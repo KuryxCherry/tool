@@ -9,17 +9,24 @@ import io.kuryx.pulse.guard.PulseXposedBridge
 class PulseApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        if (getProcessName().endsWith(":monitor")) {
+            return
+        }
+
         PulseXposedBridge.init(this)
 
         val store = TelemetryStore(this)
         val tracker = ForegroundTracker(this)
-        TelemetryHub.updateCalibration(store.loadCalibration())
-        TelemetryHub.updateOverlayConfig(store.loadOverlayConfig())
+        val config = store.loadMonitorConfig()
+        TelemetryHub.updateMonitorConfig(config)
+        TelemetryHub.updateDailyMonitoring(config.dailyEnabled)
+        TelemetryHub.updateDailySummary(store.loadDailySummary())
         TelemetryHub.updateAppStats(store.loadAppStats().values.toList())
         TelemetryHub.updateSessions(store.loadSessions())
         TelemetryHub.updateStealthStatus(
             TelemetryHub.stealthStatus.value.copy(
-                usingUsageStats = tracker.hasUsageStatsPermission()
+                usingUsageStats = tracker.hasUsageStatsPermission(),
+                dailyActive = config.dailyEnabled
             )
         )
     }

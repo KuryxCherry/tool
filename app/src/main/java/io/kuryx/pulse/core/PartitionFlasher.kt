@@ -7,6 +7,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 
 sealed class FlashOpResult {
@@ -25,6 +26,15 @@ object PartitionFlasher {
         "vbmeta",
         "vbmeta_system",
         "vendor_kernel_boot"
+    )
+
+    private val recoveryAliases = listOf("twrp", "orangefox", "ofox", "pbrp", "shrp")
+
+    private data class HeaderAnalysis(
+        val typeLabel: String,
+        val isSparse: Boolean,
+        val primaryBase: String?,
+        val candidates: List<String>
     )
 
     fun inspectDevice(): Pair<DeviceFlashInfo, List<PartitionInfo>> {
@@ -111,8 +121,9 @@ object PartitionFlasher {
     fun stageAndInspectImage(
         context: Context,
         uri: Uri,
-        partition: PartitionInfo
-    ): Result<StagedImage> {
+        partitions: List<PartitionInfo>,
+        activeSlot: String
+    ): Result<ImageInspection> {
         return runCatching {
             val resolver = context.contentResolver
             var displayName = "image.img"
@@ -127,6 +138,8 @@ object PartitionFlasher {
 
             val stagedFile = File(context.cacheDir, "staged_${System.currentTimeMillis()}.img")
             val digest = MessageDigest.getInstance("SHA-256")
+            val headerBuf = ByteArray(4096)
+            var headerLen = 0
             var totalBytes = 0L
 
             resolver.openInputStream(uri)?.use { input ->
@@ -135,6 +148,11 @@ object PartitionFlasher {
                     while (true) {
                         val read = input.read(buffer)
                         if (read <= 0) break
+                        if (headerLen < headerBuf.size) {
+                            val toCopy = minOf(read, headerBuf.size - headerLen)
+                            System.arraycopy(buffer, 0, headerBuf, headerLen, toCopy)
+                            headerLen += toCopy
+                        }
                         output.write(buffer, 0, read)
                         digest.update(buffer, 0, read)
                         totalBytes += read
@@ -147,19 +165,250 @@ object PartitionFlasher {
                 stagedFile.delete()
                 error("镜像文件为空")
             }
-            if (partition.sizeBytes > 0L && totalBytes > partition.sizeBytes) {
-                stagedFile.delete()
-                error("镜像大小 ${totalBytes} B 超过目标分区上限 ${partition.sizeBytes} B")
-            }
 
             val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
-            StagedImage(
+            val staged = StagedImage(
                 filePath = stagedFile.absolutePath,
                 displayName = displayName,
                 sizeBytes = totalBytes,
                 sha256 = sha256
             )
+
+            val header = headerBuf.copyOf(headerLen)
+            val headerInfo = analyzeHeader(header)
+            if (headerInfo.isSparse) {
+                return@runCatching ImageInspection(
+                    staged = staged,
+                    detectedTypeLabel = headerInfo.typeLabel,
+                    isSparseImage = true,
+                    suggestedBaseName = null,
+                    suggestedSlot = null,
+                    confidence = ImageMatchConfidence.MANUAL,
+                    candidateBaseNames = emptyList()
+                )
+            }
+
+            val baseSet = partitions.map { it.baseName }.filter { it.isNotBlank() }.toSet()
+            val (nameBase, nameSlot) = matchFilename(displayName, baseSet)
+
+            val headerBase = headerInfo.primaryBase
+            val (finalBase, confidence) = when {
+                nameBase == "recovery" && headerBase == "boot" -> {
+                    "recovery" to ImageMatchConfidence.HEADER_AND_NAME
+                }
+                nameBase == "vbmeta_system" && headerBase == "vbmeta" -> {
+                    "vbmeta_system" to ImageMatchConfidence.HEADER_AND_NAME
+                }
+                headerBase != null && nameBase != null && headerBase.equals(nameBase, ignoreCase = true) -> {
+                    headerBase to ImageMatchConfidence.HEADER_AND_NAME
+                }
+                headerBase != null && (baseSet.isEmpty() || headerBase in baseSet) -> {
+                    headerBase to ImageMatchConfidence.HEADER
+                }
+                nameBase != null -> {
+                    nameBase to ImageMatchConfidence.FILENAME
+                }
+                else -> null to ImageMatchConfidence.MANUAL
+            }
+
+            val finalSlot = nameSlot ?: activeSlot.takeIf { it == "_a" || it == "_b" }
+            val candidates = LinkedHashSet<String>().apply {
+                finalBase?.let { add(it) }
+                addAll(headerInfo.candidates)
+                nameBase?.let { add(it) }
+            }.filter { baseSet.isEmpty() || it in baseSet }
+
+            ImageInspection(
+                staged = staged,
+                detectedTypeLabel = headerInfo.typeLabel,
+                isSparseImage = false,
+                suggestedBaseName = finalBase,
+                suggestedSlot = finalSlot,
+                confidence = confidence,
+                candidateBaseNames = candidates
+            )
         }
+    }
+
+    fun resolveSuggestedPartition(
+        inspection: ImageInspection,
+        partitions: List<PartitionInfo>,
+        activeSlot: String
+    ): PartitionInfo? {
+        if (inspection.isSparseImage || partitions.isEmpty()) return null
+        val base = inspection.suggestedBaseName ?: return null
+        val preferredSlot = inspection.suggestedSlot ?: activeSlot
+        return partitions.firstOrNull {
+            it.baseName.equals(base, ignoreCase = true) && it.slot == preferredSlot
+        } ?: partitions.firstOrNull {
+            it.baseName.equals(base, ignoreCase = true) && it.slot == activeSlot
+        } ?: partitions.firstOrNull {
+            it.baseName.equals(base, ignoreCase = true)
+        }
+    }
+
+    private fun analyzeHeader(header: ByteArray): HeaderAnalysis {
+        if (header.size >= 4 && readUint32Le(header, 0) == 0xED26FF3AL) {
+            return HeaderAnalysis(
+                typeLabel = "Android Sparse 稀疏镜像",
+                isSparse = true,
+                primaryBase = null,
+                candidates = emptyList()
+            )
+        }
+
+        if (header.size >= 44 && matchesAscii(header, 0, "ANDROID!")) {
+            val kernelSize = readUint32Le(header, 8)
+            val ramdiskSizeV3 = readUint32Le(header, 12)
+            val headerVersion = readUint32Le(header, 40)
+            return when {
+                headerVersion in 3L..4L && kernelSize == 0L && ramdiskSizeV3 > 0L -> {
+                    HeaderAnalysis(
+                        typeLabel = "Android Boot v$headerVersion · Init Ramdisk",
+                        isSparse = false,
+                        primaryBase = "init_boot",
+                        candidates = listOf("init_boot", "boot")
+                    )
+                }
+                headerVersion in 3L..4L && kernelSize > 0L -> {
+                    HeaderAnalysis(
+                        typeLabel = "Android Boot v$headerVersion · Kernel",
+                        isSparse = false,
+                        primaryBase = "boot",
+                        candidates = listOf("boot", "recovery")
+                    )
+                }
+                else -> {
+                    HeaderAnalysis(
+                        typeLabel = "Android Boot v$headerVersion",
+                        isSparse = false,
+                        primaryBase = "boot",
+                        candidates = listOf("boot", "recovery")
+                    )
+                }
+            }
+        }
+
+        if (header.size >= 8 && matchesAscii(header, 0, "VNDRBOOT")) {
+            return HeaderAnalysis(
+                typeLabel = "Android Vendor Boot 镜像",
+                isSparse = false,
+                primaryBase = "vendor_boot",
+                candidates = listOf("vendor_boot", "vendor_kernel_boot")
+            )
+        }
+
+        if (header.size >= 4 && matchesBytes(header, 0, 0xD7, 0xB7, 0xAB, 0x1E)) {
+            return HeaderAnalysis(
+                typeLabel = "Android DTBO 设备树叠加层",
+                isSparse = false,
+                primaryBase = "dtbo",
+                candidates = listOf("dtbo")
+            )
+        }
+
+        if (header.size >= 4 && matchesAscii(header, 0, "AVB0")) {
+            return HeaderAnalysis(
+                typeLabel = "Android AVB VBMeta 校验镜像",
+                isSparse = false,
+                primaryBase = "vbmeta",
+                candidates = listOf("vbmeta", "vbmeta_system")
+            )
+        }
+
+        if (header.size >= 4 && matchesBytes(header, 0, 0x7F, 0x45, 0x4C, 0x46)) {
+            return HeaderAnalysis(
+                typeLabel = "ELF 固件镜像",
+                isSparse = false,
+                primaryBase = null,
+                candidates = emptyList()
+            )
+        }
+
+        if (header.size >= 4 && matchesBytes(header, 0, 0xD0, 0x0D, 0xFE, 0xED)) {
+            return HeaderAnalysis(
+                typeLabel = "FDT 设备树镜像",
+                isSparse = false,
+                primaryBase = "dtbo",
+                candidates = listOf("dtbo")
+            )
+        }
+
+        return HeaderAnalysis(
+            typeLabel = "原始分区镜像",
+            isSparse = false,
+            primaryBase = null,
+            candidates = emptyList()
+        )
+    }
+
+    private fun matchFilename(
+        displayName: String,
+        deviceBaseNames: Set<String>
+    ): Pair<String?, String?> {
+        val stem = displayName
+            .lowercase(Locale.US)
+            .replace(Regex("\\.(img|bin|elf|mbn|raw)$"), "")
+
+        val knownBases = if (deviceBaseNames.isNotEmpty()) {
+            deviceBaseNames
+        } else {
+            commonPartitionBases
+        }
+        val sortedBases = knownBases.sortedByDescending { it.length }
+
+        for (base in sortedBases) {
+            val escaped = Regex.escape(base.lowercase(Locale.US))
+            val pattern = Regex("(?:^|[^a-z0-9])$escaped(?:([_-])([ab]))?(?:$|[^a-z0-9])")
+            val m = pattern.find(stem)
+            if (m != null) {
+                val slotChar = m.groupValues.getOrNull(2).orEmpty()
+                val slot = if (slotChar == "a" || slotChar == "b") "_$slotChar" else extractFallbackSlot(stem)
+                return base to slot
+            }
+        }
+
+        if ("recovery" in knownBases && recoveryAliases.any { stem.contains(it) }) {
+            return "recovery" to extractFallbackSlot(stem)
+        }
+
+        for (base in sortedBases) {
+            if (base.length >= 4 && stem.contains(base.lowercase(Locale.US))) {
+                return base to extractFallbackSlot(stem)
+            }
+        }
+
+        return null to extractFallbackSlot(stem)
+    }
+
+    private fun extractFallbackSlot(stem: String): String? {
+        val slotMatch = Regex("(?:[_-])([ab])(?:$|[_-])").find(stem) ?: return null
+        val ch = slotMatch.groupValues.getOrNull(1)
+        return if (ch == "a" || ch == "b") "_$ch" else null
+    }
+
+    private fun readUint32Le(buf: ByteArray, offset: Int): Long {
+        if (offset + 4 > buf.size) return 0L
+        return (buf[offset].toLong() and 0xFFL) or
+            ((buf[offset + 1].toLong() and 0xFFL) shl 8) or
+            ((buf[offset + 2].toLong() and 0xFFL) shl 16) or
+            ((buf[offset + 3].toLong() and 0xFFL) shl 24)
+    }
+
+    private fun matchesAscii(buf: ByteArray, offset: Int, ascii: String): Boolean {
+        if (offset + ascii.length > buf.size) return false
+        for (i in ascii.indices) {
+            if ((buf[offset + i].toInt() and 0xFF) != ascii[i].code) return false
+        }
+        return true
+    }
+
+    private fun matchesBytes(buf: ByteArray, offset: Int, vararg bytes: Int): Boolean {
+        if (offset + bytes.size > buf.size) return false
+        for (i in bytes.indices) {
+            if ((buf[offset + i].toInt() and 0xFF) != bytes[i]) return false
+        }
+        return true
     }
 
     fun backupPartition(

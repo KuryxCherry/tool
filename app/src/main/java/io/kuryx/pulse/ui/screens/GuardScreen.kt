@@ -30,7 +30,6 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.LockOpen
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sync
@@ -321,15 +320,21 @@ fun GuardScreen(
                     )
                 }
                 GuardSubTab.FREEZE -> {
-                    FreezeSummaryCard(
+                    FreezeOverviewCard(
                         frozenCount = frozenCount,
                         selectedCount = selectedFreezePackages.size,
-                        autoRefreezeEnabled = guardConfig.autoRefreezeEnabled,
+                        showingFrozenOnly = filterType == AppFilterType.FROZEN_ONLY,
                         onInfoClick = {
-                            infoDialogContent = "应用冻结与划卡回冻" to
-                                "勾选需要冻结的应用后，点击底部冻结按钮即可强杀并停用组件（对全部用户态生效，不默认加入任何应用）。开启划卡自动回冻后，在 Pulse 内解冻启动的应用划卡退出时会自动重新冻结。"
+                            infoDialogContent = "应用冻结与解冻" to
+                                "勾选需要冻结或解冻的应用后，点击底部按钮即可强杀并停用或重新启用组件（对全部用户态生效，不默认加入任何应用）。划卡自动回冻默认为关闭状态，如需要可在设置页可选开启。"
                         },
-                        onAutoRefreezeChanged = { viewModel.setAutoRefreezeEnabled(it) }
+                        onToggleFrozenOnly = {
+                            filterType = if (filterType == AppFilterType.FROZEN_ONLY) {
+                                AppFilterType.THIRD_PARTY
+                            } else {
+                                AppFilterType.FROZEN_ONLY
+                            }
+                        }
                     )
                 }
             }
@@ -519,7 +524,8 @@ fun GuardScreen(
                             }
                             GuardSubTab.FREEZE -> {
                                 val selected = app.packageName in selectedFreezePackages
-                                val autoRefreezeTracked = app.packageName in guardConfig.autoRefreezePackages
+                                val autoRefreezeTracked = guardConfig.autoRefreezeEnabled &&
+                                    (app.packageName in guardConfig.autoRefreezePackages)
                                 AppFreezeRow(
                                     app = app,
                                     selected = selected,
@@ -527,8 +533,7 @@ fun GuardScreen(
                                     isProtected = isProtected,
                                     busy = guardBusy,
                                     onToggleSelect = { viewModel.toggleFreezeSelection(app.packageName) },
-                                    onUnfreeze = { viewModel.unfreezePackages(listOf(app.packageName)) },
-                                    onLaunch = { viewModel.unfreezeAndLaunchApp(app.packageName) }
+                                    onUnfreeze = { viewModel.unfreezePackages(listOf(app.packageName)) }
                                 )
                             }
                         }
@@ -804,12 +809,12 @@ private fun MasterTogglePillCard(
 }
 
 @Composable
-private fun FreezeSummaryCard(
+private fun FreezeOverviewCard(
     frozenCount: Int,
     selectedCount: Int,
-    autoRefreezeEnabled: Boolean,
+    showingFrozenOnly: Boolean,
     onInfoClick: () -> Unit,
-    onAutoRefreezeChanged: (Boolean) -> Unit
+    onToggleFrozenOnly: () -> Unit
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -826,7 +831,7 @@ private fun FreezeSummaryCard(
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = "划卡自动回冻",
+                        text = "应用冻结与解冻",
                         style = MaterialTheme.typography.titleMediumEmphasized
                     )
                     IconButton(onClick = onInfoClick, modifier = Modifier.size(30.dp)) {
@@ -846,7 +851,13 @@ private fun FreezeSummaryCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Switch(checked = autoRefreezeEnabled, onCheckedChange = onAutoRefreezeChanged)
+            if (frozenCount > 0) {
+                FilterChip(
+                    selected = showingFrozenOnly,
+                    onClick = onToggleFrozenOnly,
+                    label = { Text("仅看已冻结") }
+                )
+            }
         }
     }
 }
@@ -934,8 +945,7 @@ private fun AppFreezeRow(
     isProtected: Boolean,
     busy: Boolean,
     onToggleSelect: () -> Unit,
-    onUnfreeze: () -> Unit,
-    onLaunch: () -> Unit
+    onUnfreeze: () -> Unit
 ) {
     Surface(
         modifier = Modifier
@@ -993,27 +1003,18 @@ private fun AppFreezeRow(
             }
 
             if (app.isFrozen) {
-                IconButton(
-                    onClick = onLaunch,
-                    enabled = !busy,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = "解冻并启动",
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                }
-                IconButton(
+                FilledTonalButton(
                     onClick = onUnfreeze,
                     enabled = !busy,
-                    modifier = Modifier.size(36.dp)
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.LockOpen,
-                        contentDescription = "解冻",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp)
                     )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("解冻")
                 }
             } else if (app.isStopped) {
                 Icon(

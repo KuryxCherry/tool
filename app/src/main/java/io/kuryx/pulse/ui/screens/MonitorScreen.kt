@@ -2,9 +2,7 @@
 
 package io.kuryx.pulse.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -19,27 +17,26 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FiberManualRecord
-import androidx.compose.material.icons.rounded.Layers
-import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.Thermostat
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FloatingToolbarDefaults
-import androidx.compose.material3.HorizontalFloatingToolbar
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.runtime.Composable
@@ -52,7 +49,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.kuryx.pulse.ui.PulseViewModel
 import io.kuryx.pulse.ui.components.DualMetricSparkline
-import io.kuryx.pulse.ui.components.ExpressiveMetricTile
 import java.util.Locale
 import kotlin.math.abs
 
@@ -60,16 +56,18 @@ import kotlin.math.abs
 fun MonitorScreen(
     viewModel: PulseViewModel,
     hasOverlayPermission: Boolean,
+    hasUsagePermission: Boolean,
     onRequestOverlayPermission: () -> Unit,
+    onRequestUsagePermission: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isMonitoring by viewModel.isMonitoring.collectAsStateWithLifecycle()
+    val dailyMonitoring by viewModel.dailyMonitoring.collectAsStateWithLifecycle()
+    val gameOverlayActive by viewModel.gameOverlayActive.collectAsStateWithLifecycle()
+    val monitorConfig by viewModel.monitorConfig.collectAsStateWithLifecycle()
+    val dailySummary by viewModel.dailySummary.collectAsStateWithLifecycle()
     val sample by viewModel.latestSample.collectAsStateWithLifecycle()
-    val history by viewModel.historySamples.collectAsStateWithLifecycle()
     val recState by viewModel.recordingState.collectAsStateWithLifecycle()
-    val calibration by viewModel.calibration.collectAsStateWithLifecycle()
-    val overlayCfg by viewModel.overlayConfig.collectAsStateWithLifecycle()
-    val caps by viewModel.capabilities.collectAsStateWithLifecycle()
+    val stealth by viewModel.stealthStatus.collectAsStateWithLifecycle()
     val selectedPresetSec by viewModel.selectedTimedSec.collectAsStateWithLifecycle()
 
     val toggleColors = ToggleButtonDefaults.colors(
@@ -79,188 +77,312 @@ fun MonitorScreen(
         checkedContentColor = MaterialTheme.colorScheme.onSecondaryContainer
     )
 
-    Box(modifier = modifier.fillMaxSize()) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 104.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            item {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.extraLarge,
-                    color = MaterialTheme.colorScheme.primaryContainer
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            val containerColor = if (dailyMonitoring) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerHigh
+            }
+            val contentColor = if (dailyMonitoring) {
+                MaterialTheme.colorScheme.onPrimaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            }
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.extraLarge,
+                color = containerColor
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Column(
-                        modifier = Modifier.padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (isMonitoring) "实时监测运行中" else "Root 管道已休眠",
-                                    style = MaterialTheme.typography.titleMediumEmphasized,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                                Text(
-                                    text = if (isMonitoring) {
-                                        "当前前台: ${sample.foregroundLabel.ifBlank { "桌面 / 系统" }}"
-                                    } else {
-                                        "无常驻守护进程，点击下方启动按需采样"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            AssistChip(
-                                onClick = { viewModel.probeOnce() },
-                                label = { Text("${sample.batteryPercent}%") },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = if (sample.isCharging) {
-                                            Icons.Rounded.BatteryChargingFull
-                                        } else {
-                                            Icons.Rounded.Bolt
-                                        },
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "日用功耗常驻监测",
+                                style = MaterialTheme.typography.titleMediumEmphasized,
+                                color = contentColor
+                            )
+                            Text(
+                                text = if (dailyMonitoring) {
+                                    "独立轻量进程 · 零 Root · 息屏零唤醒"
+                                } else {
+                                    "开启后后台低占用记录亮屏与待机功耗"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = contentColor.copy(alpha = 0.78f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
+                        Switch(
+                            checked = dailyMonitoring,
+                            onCheckedChange = { viewModel.setDailyMonitorEnabled(it) }
+                        )
+                    }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.Bottom
-                        ) {
-                            Column {
-                                Text(
-                                    text = "整机瞬时功耗",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
-                                )
-                                Text(
-                                    text = String.format(Locale.US, "%.2f W", sample.powerW),
-                                    style = MaterialTheme.typography.displayMediumEmphasized.merge(
-                                        TextStyle(fontFeatureSettings = "tnum")
-                                    ),
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                            }
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text(
-                                    text = "实时帧率",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
-                                )
-                                Text(
-                                    text = if (sample.fps > 0.0) {
-                                        String.format(Locale.US, "%.1f FPS", sample.fps)
-                                    } else {
-                                        "-- FPS"
-                                    },
-                                    style = MaterialTheme.typography.headlineLargeEmphasized.merge(
-                                        TextStyle(fontFeatureSettings = "tnum")
-                                    ),
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Bottom
+                    ) {
+                        Column {
+                            Text(
+                                text = String.format(Locale.US, "%.2f W", sample.powerW),
+                                style = MaterialTheme.typography.displaySmallEmphasized.merge(
+                                    TextStyle(fontFeatureSettings = "tnum")
+                                ),
+                                color = contentColor
+                            )
                             Text(
                                 text = String.format(
                                     Locale.US,
-                                    "%.0f mA · %.2f V · %s",
+                                    "%.0f mA · %.2f V · %d%% · %.1f°C",
                                     abs(sample.currentMa),
                                     sample.voltageV,
-                                    if (sample.isCharging) "充电中" else "放电计入功耗"
+                                    sample.batteryPercent,
+                                    sample.batteryTempC
                                 ),
                                 style = MaterialTheme.typography.labelMedium.merge(
                                     TextStyle(fontFeatureSettings = "tnum")
                                 ),
-                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                                color = contentColor.copy(alpha = 0.82f)
                             )
-                            Text(
-                                text = String.format(
-                                    Locale.US,
-                                    "电池 %.1f°C · SoC %.1f°C",
-                                    sample.batteryTempC,
-                                    sample.socTempC
-                                ),
-                                style = MaterialTheme.typography.labelMedium.merge(
-                                    TextStyle(fontFeatureSettings = "tnum")
-                                ),
-                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                        }
+                        AssistChip(
+                            onClick = { viewModel.refreshBatterySnapshotIfIdle() },
+                            label = {
+                                Text(
+                                    when {
+                                        sample.isCharging -> "充电暂停"
+                                        dailyMonitoring -> "放电统计中"
+                                        else -> "点击刷新"
+                                    }
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (sample.isCharging) {
+                                        Icons.Rounded.BatteryChargingFull
+                                    } else {
+                                        Icons.Rounded.Bolt
+                                    },
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        DailyMetricCell(
+                            title = "亮屏均功",
+                            value = String.format(Locale.US, "%.2f W", dailySummary.screenOnAvgPowerW),
+                            subtitle = formatDurationShort(dailySummary.screenOnSeconds),
+                            modifier = Modifier.weight(1f)
+                        )
+                        DailyMetricCell(
+                            title = "息屏待机",
+                            value = if (dailySummary.screenOffSeconds > 1.0) {
+                                String.format(Locale.US, "%.0f mA", dailySummary.screenOffAvgCurrentMa)
+                            } else {
+                                "--"
+                            },
+                            subtitle = formatDurationShort(dailySummary.screenOffSeconds),
+                            modifier = Modifier.weight(1f)
+                        )
+                        DailyMetricCell(
+                            title = "累计耗电",
+                            value = String.format(Locale.US, "%.1f mWh", dailySummary.totalEnergyMwh),
+                            subtitle = String.format(
+                                Locale.US,
+                                "峰值 %.1f°C",
+                                maxOf(dailySummary.maxBatteryTempC, sample.batteryTempC)
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    if (dailySummary.recentPowerPoints.size >= 2) {
+                        Surface(
+                            shape = MaterialTheme.shapes.large,
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+                        ) {
+                            DualMetricSparkline(
+                                powerPoints = dailySummary.recentPowerPoints,
+                                fpsPoints = emptyList(),
+                                heightDp = 104,
+                                showFps = false,
+                                modifier = Modifier.padding(12.dp)
                             )
                         }
                     }
-                }
-            }
 
-            if (!hasOverlayPermission) {
-                item {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = MaterialTheme.shapes.extraLarge,
-                        color = MaterialTheme.colorScheme.tertiaryContainer
-                    ) {
+                    if (!hasUsagePermission) {
                         Row(
-                            modifier = Modifier.padding(16.dp),
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "需要悬浮窗权限",
-                                    style = MaterialTheme.typography.titleSmallEmphasized,
-                                    color = MaterialTheme.colorScheme.onTertiaryContainer
-                                )
-                                Text(
-                                    text = "用于在游戏中悬浮显示帧率与功耗状态",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            FilledTonalButton(onClick = onRequestOverlayPermission) {
+                            Text(
+                                text = "授予「使用情况访问」可免 Root 按软件归因耗电",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = contentColor.copy(alpha = 0.85f),
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onRequestUsagePermission) {
                                 Text("去授权")
                             }
                         }
                     }
                 }
             }
+        }
 
-            item {
-                AnimatedVisibility(visible = recState.isRecording) {
-                    Surface(
+        item {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.extraLarge,
+                color = MaterialTheme.colorScheme.surfaceContainer
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = MaterialTheme.shapes.extraLarge,
-                        color = MaterialTheme.colorScheme.secondaryContainer
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(
-                            modifier = Modifier.padding(18.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "游戏功耗监测",
+                                style = MaterialTheme.typography.titleMediumEmphasized
+                            )
+                            Text(
+                                text = "点击开启悬浮窗 → 轻点悬浮窗开始记录 → 再点保存",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(onClick = { viewModel.probeOnce() }) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "探测帧率节点")
+                        }
+                    }
+
+                    if (!hasOverlayPermission) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.large,
+                            color = MaterialTheme.colorScheme.tertiaryContainer
                         ) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.padding(14.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "需要先授予悬浮窗权限才能在游戏中展示控制胶囊",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                FilledTonalButton(onClick = onRequestOverlayPermission) {
+                                    Text("去授权")
+                                }
+                            }
+                        }
+                    } else if (!gameOverlayActive) {
+                        Button(
+                            onClick = { viewModel.startGameOverlay() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PictureInPictureAlt,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("开启游戏悬浮窗")
+                        }
+                    } else {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.large,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
                                     Text(
-                                        text = "正在录制: ${recState.targetLabel}",
-                                        style = MaterialTheme.typography.titleMediumEmphasized,
+                                        text = if (sample.fps > 0.0) {
+                                            String.format(Locale.US, "%.1f FPS", sample.fps)
+                                        } else {
+                                            "-- FPS"
+                                        },
+                                        style = MaterialTheme.typography.headlineSmallEmphasized.merge(
+                                            TextStyle(fontFeatureSettings = "tnum")
+                                        ),
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = String.format(
+                                            Locale.US,
+                                            "%.2f W · 电池 %.1f°C · SoC %.1f°C",
+                                            sample.powerW,
+                                            sample.batteryTempC,
+                                            sample.socTempC
+                                        ),
+                                        style = MaterialTheme.typography.labelMedium.merge(
+                                            TextStyle(fontFeatureSettings = "tnum")
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text(
+                                    text = "帧率来源: ${stealth.fpsSourceLabel} · 前台: ${sample.foregroundLabel.ifBlank { "桌面 / 系统" }}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        if (recState.isRecording) {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = MaterialTheme.shapes.large,
+                                color = MaterialTheme.colorScheme.secondaryContainer
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "正在记录: ${recState.targetLabel}",
+                                        style = MaterialTheme.typography.titleSmallEmphasized,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -283,222 +405,187 @@ fun MonitorScreen(
                                         ),
                                         color = MaterialTheme.colorScheme.onSecondaryContainer
                                     )
-                                }
-                                FilledTonalButton(onClick = { viewModel.stopRecording() }) {
-                                    Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("结束保存")
+                                    if (recState.plannedDurationSec > 0) {
+                                        val progress = (recState.elapsedSec.toFloat() / recState.plannedDurationSec.coerceAtLeast(1))
+                                            .coerceIn(0f, 1f)
+                                        LinearWavyProgressIndicator(
+                                            progress = { progress },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    } else {
+                                        LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                    }
                                 }
                             }
-                            if (recState.plannedDurationSec > 0) {
-                                val progress = (recState.elapsedSec.toFloat() / recState.plannedDurationSec.coerceAtLeast(1))
-                                    .coerceIn(0f, 1f)
-                                LinearWavyProgressIndicator(
-                                    progress = { progress },
-                                    modifier = Modifier.fillMaxWidth()
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    if (recState.isRecording) viewModel.stopRecording() else viewModel.startRecording()
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = if (recState.isRecording) Icons.Rounded.Stop else Icons.Rounded.FiberManualRecord,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
                                 )
-                            } else {
-                                LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (recState.isRecording) "结束并保存" else "开始记录")
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.stopGameOverlay() }
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("关闭悬浮窗")
                             }
                         }
                     }
-                }
-            }
 
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    ExpressiveMetricTile(
-                        title = "电芯电流 / 电压",
-                        value = String.format(Locale.US, "%.0f mA", abs(sample.currentMa)),
-                        subtitle = String.format(Locale.US, "%.3f V · 倍率 %dx", sample.voltageV, calibration.cellMultiplier),
-                        accentColor = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.weight(1f)
-                    )
-                    ExpressiveMetricTile(
-                        title = "热状态",
-                        value = String.format(Locale.US, "%.1f °C", sample.batteryTempC),
-                        subtitle = if (sample.socTempC > 0.0) {
-                            String.format(Locale.US, "SoC %.1f °C", sample.socTempC)
-                        } else {
-                            "未检测到 SoC 节点"
-                        },
-                        accentColor = MaterialTheme.colorScheme.tertiary,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-            item {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.extraLarge,
-                    color = MaterialTheme.colorScheme.surfaceContainer
-                ) {
-                    DualMetricSparkline(
-                        powerPoints = history.map { it.powerW },
-                        fpsPoints = history.map { it.fps },
-                        modifier = Modifier.padding(18.dp)
+                    Text(
+                        text = "记录时长模式",
+                        style = MaterialTheme.typography.labelLarge
                     )
-                }
-            }
-
-            item {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.extraLarge,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow
-                ) {
-                    Column(
-                        modifier = Modifier.padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    val presets = listOf(0 to "手动", 180 to "3m", 300 to "5m", 600 to "10m")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)
                     ) {
-                        Text(
-                            text = "定时帧率测试时长",
-                            style = MaterialTheme.typography.titleSmallEmphasized
-                        )
-                        val presets = listOf(0 to "手动", 180 to "3m", 300 to "5m", 600 to "10m", 900 to "15m")
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)
-                        ) {
-                            presets.forEachIndexed { idx, (sec, label) ->
-                                val shapes = when (idx) {
-                                    0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
-                                    presets.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
-                                    else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
-                                }
-                                ToggleButton(
-                                    checked = selectedPresetSec == sec,
-                                    onCheckedChange = { viewModel.setTimedDurationPreset(sec) },
-                                    shapes = shapes,
-                                    colors = toggleColors,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text(label, maxLines = 1)
-                                }
+                        presets.forEachIndexed { idx, (sec, label) ->
+                            val shapes = when (idx) {
+                                0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                                presets.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                                else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
                             }
-                        }
-
-                        Spacer(modifier = Modifier.height(2.dp))
-
-                        Text(
-                            text = "采样周期",
-                            style = MaterialTheme.typography.titleSmallEmphasized
-                        )
-                        val intervals = listOf(500L to "0.5s", 1000L to "1s", 2000L to "2s")
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)
-                        ) {
-                            intervals.forEachIndexed { idx, (ms, label) ->
-                                val shapes = when (idx) {
-                                    0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
-                                    intervals.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
-                                    else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
-                                }
-                                ToggleButton(
-                                    checked = calibration.sampleIntervalMs == ms,
-                                    onCheckedChange = {
-                                        viewModel.updateCalibration { it.copy(sampleIntervalMs = ms) }
-                                    },
-                                    shapes = shapes,
-                                    colors = toggleColors,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text(label, maxLines = 1)
-                                }
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "帧率来源: ${caps.fpsSource.label}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = "原始节点: cur=${sample.rawCurrent} / vol=${sample.rawVoltage}",
-                                    style = MaterialTheme.typography.labelSmall.merge(
-                                        TextStyle(fontFeatureSettings = "tnum")
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            IconButton(onClick = { viewModel.probeOnce() }) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = "探测节点")
+                            ToggleButton(
+                                checked = selectedPresetSec == sec,
+                                onCheckedChange = { viewModel.setTimedDurationPreset(sec) },
+                                shapes = shapes,
+                                colors = toggleColors,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(label, maxLines = 1)
                             }
                         }
                     }
-                }
-            }
-        }
 
-        HorizontalFloatingToolbar(
-            expanded = true,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 16.dp),
-            colors = FloatingToolbarDefaults.standardFloatingToolbarColors(),
-            floatingActionButton = {
-                FloatingToolbarDefaults.VibrantFloatingActionButton(
-                    onClick = {
-                        if (isMonitoring) viewModel.stopMonitor() else viewModel.startMonitor()
-                    }
-                ) {
-                    Icon(
-                        imageVector = if (isMonitoring) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                        contentDescription = if (isMonitoring) "停止监测" else "启动监测"
+                    Text(
+                        text = "游戏采样周期",
+                        style = MaterialTheme.typography.labelLarge
                     )
-                }
-            }
-        ) {
-            IconButton(
-                onClick = {
-                    if (!hasOverlayPermission) {
-                        onRequestOverlayPermission()
-                    } else {
-                        viewModel.toggleOverlay(!overlayCfg.enabled)
+                    val intervals = listOf(500L to "0.5s", 1000L to "1s", 2000L to "2s")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)
+                    ) {
+                        intervals.forEachIndexed { idx, (ms, label) ->
+                            val shapes = when (idx) {
+                                0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                                intervals.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                                else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                            }
+                            ToggleButton(
+                                checked = monitorConfig.gameIntervalMs == ms,
+                                onCheckedChange = {
+                                    viewModel.updateMonitorConfig { cfg -> cfg.copy(gameIntervalMs = ms) }
+                                },
+                                shapes = shapes,
+                                colors = toggleColors,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(label, maxLines = 1)
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("悬浮窗紧凑单行模式", style = MaterialTheme.typography.bodyMedium)
+                        Switch(
+                            checked = monitorConfig.overlayConfig.compactMode,
+                            onCheckedChange = { compact ->
+                                viewModel.updateOverlayConfig { it.copy(compactMode = compact) }
+                            }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("锁定穿透（游戏防误触）", style = MaterialTheme.typography.bodyMedium)
+                        Switch(
+                            checked = monitorConfig.overlayConfig.locked,
+                            onCheckedChange = { locked ->
+                                viewModel.updateOverlayConfig { it.copy(locked = locked) }
+                            }
+                        )
                     }
                 }
-            ) {
-                Icon(
-                    imageVector = if (overlayCfg.enabled) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
-                    contentDescription = "切换悬浮窗"
-                )
-            }
-            IconButton(
-                onClick = {
-                    if (recState.isRecording) viewModel.stopRecording() else viewModel.startRecording()
-                }
-            ) {
-                Icon(
-                    imageVector = if (recState.isRecording) Icons.Rounded.Stop else Icons.Rounded.FiberManualRecord,
-                    tint = if (recState.isRecording) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.primary
-                    },
-                    contentDescription = if (recState.isRecording) "结束录制" else "开始录制"
-                )
-            }
-            IconButton(
-                onClick = {
-                    viewModel.updateOverlayConfig { it.copy(compactMode = !it.compactMode) }
-                }
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Layers,
-                    contentDescription = "切换紧凑/详细悬浮窗"
-                )
             }
         }
+    }
+}
+
+@Composable
+private fun DailyMetricCell(
+    title: String,
+    value: String,
+    subtitle: String,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMediumEmphasized.merge(
+                    TextStyle(fontFeatureSettings = "tnum")
+                ),
+                maxLines = 1
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall.merge(
+                    TextStyle(fontFeatureSettings = "tnum")
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+private fun formatDurationShort(totalSeconds: Double): String {
+    val sec = totalSeconds.toLong().coerceAtLeast(0L)
+    val h = sec / 3600L
+    val m = (sec % 3600L) / 60L
+    val s = sec % 60L
+    return when {
+        h > 0L -> "${h}h ${m}m"
+        m > 0L -> "${m}m ${s}s"
+        else -> "${s}s"
     }
 }

@@ -9,6 +9,18 @@ object TelemetryHub {
     private val _isMonitoring = MutableStateFlow(false)
     val isMonitoring: StateFlow<Boolean> = _isMonitoring.asStateFlow()
 
+    private val _dailyMonitoring = MutableStateFlow(false)
+    val dailyMonitoring: StateFlow<Boolean> = _dailyMonitoring.asStateFlow()
+
+    private val _gameOverlayActive = MutableStateFlow(false)
+    val gameOverlayActive: StateFlow<Boolean> = _gameOverlayActive.asStateFlow()
+
+    private val _monitorConfig = MutableStateFlow(MonitorConfig())
+    val monitorConfig: StateFlow<MonitorConfig> = _monitorConfig.asStateFlow()
+
+    private val _dailySummary = MutableStateFlow(DailyPowerSummary())
+    val dailySummary: StateFlow<DailyPowerSummary> = _dailySummary.asStateFlow()
+
     private val _capabilities = MutableStateFlow(HardwareCapabilities())
     val capabilities: StateFlow<HardwareCapabilities> = _capabilities.asStateFlow()
 
@@ -40,6 +52,26 @@ object TelemetryHub {
         _isMonitoring.value = active
     }
 
+    fun updateDailyMonitoring(active: Boolean) {
+        _dailyMonitoring.value = active
+        _isMonitoring.value = active || _gameOverlayActive.value
+    }
+
+    fun updateGameOverlayActive(active: Boolean) {
+        _gameOverlayActive.value = active
+        _isMonitoring.value = _dailyMonitoring.value || active
+    }
+
+    fun updateMonitorConfig(config: MonitorConfig) {
+        _monitorConfig.value = config
+        _calibration.value = config.calibration
+        _overlayConfig.value = config.overlayConfig
+    }
+
+    fun updateDailySummary(summary: DailyPowerSummary) {
+        _dailySummary.value = summary
+    }
+
     fun updateCapabilities(caps: HardwareCapabilities) {
         _capabilities.value = caps
     }
@@ -69,10 +101,12 @@ object TelemetryHub {
 
     fun updateCalibration(config: CalibrationConfig) {
         _calibration.value = config
+        _monitorConfig.value = _monitorConfig.value.copy(calibration = config)
     }
 
     fun updateOverlayConfig(config: OverlayConfig) {
         _overlayConfig.value = config
+        _monitorConfig.value = _monitorConfig.value.copy(overlayConfig = config)
     }
 
     fun updateStealthStatus(status: StealthStatus) {

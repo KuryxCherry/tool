@@ -1,22 +1,34 @@
 package io.kuryx.pulse.ui
 
 import android.app.Application
+import android.content.ComponentName
+import android.content.Intent
+import android.content.ServiceConnection
 import android.net.Uri
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.kuryx.pulse.core.AppPowerStat
 import io.kuryx.pulse.core.BackupEntry
+import io.kuryx.pulse.core.BatterySensor
 import io.kuryx.pulse.core.BenchmarkSession
 import io.kuryx.pulse.core.CalibrationConfig
+import io.kuryx.pulse.core.DailyPowerSummary
 import io.kuryx.pulse.core.DeviceFlashInfo
 import io.kuryx.pulse.core.FlashOpResult
 import io.kuryx.pulse.core.ForegroundTracker
 import io.kuryx.pulse.core.HardwareProbe
+import io.kuryx.pulse.core.ImageInspection
+import io.kuryx.pulse.core.MonitorConfig
 import io.kuryx.pulse.core.OverlayConfig
 import io.kuryx.pulse.core.PartitionFlasher
 import io.kuryx.pulse.core.PartitionInfo
 import io.kuryx.pulse.core.RebootMode
-import io.kuryx.pulse.core.StagedImage
+import io.kuryx.pulse.core.StealthStatus
 import io.kuryx.pulse.core.TelemetryHub
 import io.kuryx.pulse.core.TelemetryStore
 import io.kuryx.pulse.guard.AppGuardRepository
@@ -24,13 +36,16 @@ import io.kuryx.pulse.guard.GuardConfig
 import io.kuryx.pulse.guard.GuardContract
 import io.kuryx.pulse.guard.ManagedAppInfo
 import io.kuryx.pulse.guard.PulseXposedBridge
+import io.kuryx.pulse.service.MonitorIpc
 import io.kuryx.pulse.service.MonitorService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 data class FlashUiState(
     val isScanning: Boolean = false,
@@ -39,10 +54,9 @@ data class FlashUiState(
     val deviceInfo: DeviceFlashInfo = DeviceFlashInfo(),
     val partitions: List<PartitionInfo> = emptyList(),
     val backups: List<BackupEntry> = emptyList(),
-    val showAllPartitions: Boolean = false,
-    val showInactiveSlot: Boolean = false,
-    val pendingPartition: PartitionInfo? = null,
-    val pendingStaged: StagedImage? = null,
+    val stagedInspection: ImageInspection? = null,
+    val selectedPartition: PartitionInfo? = null,
+    val showFlashConfirmDialog: Boolean = false,
     val autoBackupBeforeFlash: Boolean = true,
     val statusMessage: String? = null
 )
@@ -51,8 +65,13 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     private val store = TelemetryStore(application)
     private val tracker = ForegroundTracker(application)
+    private val batterySensor = BatterySensor(application)
 
     val isMonitoring = TelemetryHub.isMonitoring
+    val dailyMonitoring = TelemetryHub.dailyMonitoring
+    val gameOverlayActive = TelemetryHub.gameOverlayActive
+    val monitorConfig = TelemetryHub.monitorConfig
+    val dailySummary = TelemetryHub.dailySummary
     val capabilities = TelemetryHub.capabilities
     val latestSample = TelemetryHub.latestSample
     val historySamples = TelemetryHub.historySamples
@@ -63,7 +82,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     val overlayConfig = TelemetryHub.overlayConfig
     val stealthStatus = TelemetryHub.stealthStatus
 
-    private val _selectedTimedSec = MutableStateFlow(300)
+    private val _selectedTimedSec = MutableStateFlow(0)
     val selectedTimedSec: StateFlow<Int> = _selectedTimedSec.asStateFlow()
 
     private val _flashState = MutableStateFlow(FlashUiState(backups = store.loadBackups()))
@@ -91,7 +110,143 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     private var pendingCsvContent: String? = null
     private var pendingExportBackup: BackupEntry? = null
-    private var partitionForImagePick: PartitionInfo? = null
+
+    private var serviceMessenger: Messenger? = null
+    private var isServiceBound = false
+    private var isClientAttached = false
+
+    private val clientHandler = object : Handler(Looper.getMainLooper()) {
+        override fun handleMessage(msg: Message) {
+            when (msg.what) {
+                MonitorIpc.MSG_SNAPSHOT -> {
+                    val snap = MonitorIpc.decodeSnapshot(msg.data)
+                    TelemetryHub.updateDailyMonitoring(snap.dailyEnabled)
+                    TelemetryHub.updateGameOverlayActive(snap.gameOverlayActive)
+                    if (snap.sample.timestampMs > 0L) {
+                        TelemetryHub.pushSample(snap.sample)
+                    }
+                    TelemetryHub.updateRecordingState(snap.recordingState)
+                    TelemetryHub.updateDailySummary(snap.dailySummary)
+                    TelemetryHub.updateStealthStatus(
+                        StealthStatus(
+                            rootWorkerRunning = snap.rootShellActive,
+                            overlayVisible = snap.gameOverlayActive,
+                            usingUsageStats = snap.usingUsageStats,
+                            fpsSourceLabel = snap.fpsSourceLabel,
+                            separateMonitorProcess = true,
+                            dailyZeroRoot = true,
+                            dailyActive = snap.dailyEnabled,
+                            gameOverlayActive = snap.gameOverlayActive
+                        )
+                    )
+                    if (TelemetryHub.monitorConfig.value.dailyEnabled != snap.dailyEnabled) {
+                        TelemetryHub.updateMonitorConfig(
+                            TelemetryHub.monitorConfig.value.copy(dailyEnabled = snap.dailyEnabled)
+                        )
+                    }
+                }
+                MonitorIpc.MSG_DATA_UPDATED -> {
+                    reloadTelemetryFromDisk()
+                }
+                MonitorIpc.MSG_CONFIG_UPDATED -> {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        val cfg = store.loadMonitorConfig()
+                        TelemetryHub.updateMonitorConfig(cfg)
+                    }
+                }
+            }
+        }
+    }
+    private val clientMessenger = Messenger(clientHandler)
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val remote = Messenger(service)
+            serviceMessenger = remote
+            val reg = Message.obtain(null, MonitorIpc.MSG_REGISTER_CLIENT).apply {
+                replyTo = clientMessenger
+            }
+            runCatching { remote.send(reg) }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            serviceMessenger = null
+            TelemetryHub.updateGameOverlayActive(false)
+            reloadTelemetryFromDisk()
+        }
+    }
+
+    fun attachMonitorClient() {
+        isClientAttached = true
+        reloadTelemetryFromDisk()
+        refreshBatterySnapshotIfIdle()
+        bindExistingMonitorService()
+    }
+
+    fun detachMonitorClient() {
+        isClientAttached = false
+        val remote = serviceMessenger
+        if (remote != null) {
+            val unreg = Message.obtain(null, MonitorIpc.MSG_UNREGISTER_CLIENT).apply {
+                replyTo = clientMessenger
+            }
+            runCatching { remote.send(unreg) }
+        }
+        if (isServiceBound) {
+            runCatching { getApplication<Application>().unbindService(serviceConnection) }
+            isServiceBound = false
+        }
+        serviceMessenger = null
+    }
+
+    private fun bindExistingMonitorService() {
+        if (isServiceBound) return
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, MonitorService::class.java)
+        isServiceBound = runCatching {
+            ctx.bindService(intent, serviceConnection, 0)
+        }.getOrDefault(false)
+    }
+
+    private fun rebindMonitorClient() {
+        viewModelScope.launch {
+            delay(180L)
+            if (!isClientAttached || serviceMessenger != null) return@launch
+            if (isServiceBound) {
+                runCatching { getApplication<Application>().unbindService(serviceConnection) }
+                isServiceBound = false
+            }
+            bindExistingMonitorService()
+        }
+    }
+
+    private fun reloadTelemetryFromDisk() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = store.loadMonitorConfig()
+            val summary = store.loadDailySummary()
+            val stats = store.loadAppStats().values.toList()
+            val sessionsList = store.loadSessions()
+            TelemetryHub.updateMonitorConfig(cfg)
+            TelemetryHub.updateDailySummary(summary)
+            TelemetryHub.updateAppStats(stats)
+            TelemetryHub.updateSessions(sessionsList)
+        }
+    }
+
+    fun refreshBatterySnapshotIfIdle() {
+        if (serviceMessenger != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            batterySensor.seedFromStickyBroadcast()
+            val sample = batterySensor.readSample(
+                calibration = monitorConfig.value.calibration,
+                foregroundPkg = "",
+                foregroundLabel = "待机预览"
+            )
+            if (serviceMessenger == null) {
+                TelemetryHub.pushSample(sample)
+            }
+        }
+    }
 
     fun refreshUsagePermissionState() {
         TelemetryHub.updateStealthStatus(
@@ -103,6 +258,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     fun probeOnce() {
         viewModelScope.launch(Dispatchers.IO) {
+            batterySensor.seedFromStickyBroadcast()
             val caps = HardwareProbe.probeCapabilities()
             TelemetryHub.updateCapabilities(caps)
             TelemetryHub.updateStealthStatus(
@@ -114,21 +270,36 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startMonitor() {
-        MonitorService.startMonitor(getApplication())
-    }
+    fun setDailyMonitorEnabled(enabled: Boolean) {
+        val wasRunning = serviceMessenger != null || isServiceBound || dailyMonitoring.value || gameOverlayActive.value
+        val next = monitorConfig.value.copy(dailyEnabled = enabled)
+        store.saveMonitorConfig(next)
+        TelemetryHub.updateMonitorConfig(next)
+        TelemetryHub.updateDailyMonitoring(enabled)
+        TelemetryHub.updateStealthStatus(
+            TelemetryHub.stealthStatus.value.copy(dailyActive = enabled)
+        )
 
-    fun stopMonitor() {
-        MonitorService.stopMonitor(getApplication())
-    }
-
-    fun toggleOverlay(show: Boolean) {
-        val next = overlayConfig.value.copy(enabled = show)
-        store.saveOverlayConfig(next)
-        TelemetryHub.updateOverlayConfig(next)
-        if (isMonitoring.value) {
-            MonitorService.toggleOverlay(getApplication(), show)
+        if (enabled) {
+            MonitorService.startDailyMonitor(getApplication())
+            rebindMonitorClient()
+        } else if (wasRunning) {
+            MonitorService.stopDailyMonitor(getApplication())
         }
+    }
+
+    fun startGameOverlay() {
+        MonitorService.startGameHud(getApplication())
+        TelemetryHub.updateGameOverlayActive(true)
+        rebindMonitorClient()
+    }
+
+    fun stopGameOverlay() {
+        val wasRunning = serviceMessenger != null || isServiceBound || gameOverlayActive.value || dailyMonitoring.value
+        if (wasRunning) {
+            MonitorService.stopGameHud(getApplication())
+        }
+        TelemetryHub.updateGameOverlayActive(false)
     }
 
     fun setTimedDurationPreset(seconds: Int) {
@@ -137,30 +308,44 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startRecording() {
         MonitorService.startRecording(getApplication(), _selectedTimedSec.value)
+        TelemetryHub.updateGameOverlayActive(true)
+        rebindMonitorClient()
     }
 
     fun stopRecording() {
-        MonitorService.stopRecording(getApplication())
-    }
-
-    fun updateCalibration(transform: (CalibrationConfig) -> CalibrationConfig) {
-        val next = transform(calibration.value)
-        store.saveCalibration(next)
-        TelemetryHub.updateCalibration(next)
-    }
-
-    fun updateOverlayConfig(transform: (OverlayConfig) -> OverlayConfig) {
-        val next = transform(overlayConfig.value)
-        store.saveOverlayConfig(next)
-        TelemetryHub.updateOverlayConfig(next)
-        if (isMonitoring.value) {
-            MonitorService.updateConfig(getApplication())
+        if (serviceMessenger != null || gameOverlayActive.value || recordingState.value.isRecording) {
+            MonitorService.stopRecording(getApplication())
         }
     }
 
+    fun updateMonitorConfig(transform: (MonitorConfig) -> MonitorConfig) {
+        val next = transform(monitorConfig.value)
+        store.saveMonitorConfig(next)
+        TelemetryHub.updateMonitorConfig(next)
+        if (serviceMessenger != null) {
+            MonitorService.reloadConfig(getApplication())
+        }
+    }
+
+    fun updateCalibration(transform: (CalibrationConfig) -> CalibrationConfig) {
+        updateMonitorConfig { it.copy(calibration = transform(it.calibration)) }
+    }
+
+    fun updateOverlayConfig(transform: (OverlayConfig) -> OverlayConfig) {
+        updateMonitorConfig { it.copy(overlayConfig = transform(it.overlayConfig)) }
+    }
+
     fun clearAppStats() {
-        store.clearAppStats()
-        TelemetryHub.updateAppStats(emptyList())
+        if (serviceMessenger != null) {
+            MonitorService.clearDailyStats(getApplication())
+        } else {
+            viewModelScope.launch(Dispatchers.IO) {
+                store.clearAppStats()
+                store.clearDailySummary()
+                TelemetryHub.updateAppStats(emptyList())
+                TelemetryHub.updateDailySummary(DailyPowerSummary())
+            }
+        }
     }
 
     fun deleteSession(id: String) {
@@ -197,75 +382,130 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val (info, parts) = PartitionFlasher.inspectDevice()
             val backups = store.loadBackups()
+            val curInspection = _flashState.value.stagedInspection
+            val autoMatched = if (curInspection != null && _flashState.value.selectedPartition == null) {
+                PartitionFlasher.resolveSuggestedPartition(curInspection, parts, info.activeSlot)
+            } else {
+                _flashState.value.selectedPartition
+            }
             _flashState.value = _flashState.value.copy(
                 isScanning = false,
                 deviceInfo = info,
                 partitions = parts,
                 backups = backups,
+                selectedPartition = autoMatched,
                 statusMessage = if (parts.isEmpty()) "未检测到分区或尚未授予 Root 权限" else null
             )
         }
     }
 
-    fun setShowAllPartitions(showAll: Boolean) {
-        _flashState.value = _flashState.value.copy(showAllPartitions = showAll)
-    }
-
-    fun setShowInactiveSlot(inactive: Boolean) {
-        _flashState.value = _flashState.value.copy(showInactiveSlot = inactive)
-    }
-
-    fun setAutoBackup(enabled: Boolean) {
-        _flashState.value = _flashState.value.copy(autoBackupBeforeFlash = enabled)
-    }
-
-    fun beginImagePickFor(partition: PartitionInfo) {
-        partitionForImagePick = partition
-    }
-
     fun onImagePicked(uri: Uri?) {
-        val partition = partitionForImagePick ?: return
-        partitionForImagePick = null
         if (uri == null) return
+        val oldStagedPath = _flashState.value.stagedInspection?.staged?.filePath
+        if (!oldStagedPath.isNullOrEmpty()) {
+            runCatching { File(oldStagedPath).delete() }
+        }
 
-        _flashState.value = _flashState.value.copy(isBusy = true, busyStep = "正在校验镜像文件并计算 SHA-256...")
+        _flashState.value = _flashState.value.copy(
+            isBusy = true,
+            busyStep = "正在解析镜像头并匹配目标分区...",
+            stagedInspection = null,
+            selectedPartition = null,
+            showFlashConfirmDialog = false,
+            statusMessage = null
+        )
+
         viewModelScope.launch(Dispatchers.IO) {
-            val res = PartitionFlasher.stageAndInspectImage(getApplication(), uri, partition)
+            var info = _flashState.value.deviceInfo
+            var parts = _flashState.value.partitions
+            if (parts.isEmpty()) {
+                val inspected = PartitionFlasher.inspectDevice()
+                info = inspected.first
+                parts = inspected.second
+            }
+
+            val res = PartitionFlasher.stageAndInspectImage(
+                context = getApplication(),
+                uri = uri,
+                partitions = parts,
+                activeSlot = info.activeSlot
+            )
             if (res.isSuccess) {
+                val inspection = res.getOrThrow()
+                val suggested = PartitionFlasher.resolveSuggestedPartition(
+                    inspection = inspection,
+                    partitions = parts,
+                    activeSlot = info.activeSlot
+                )
                 _flashState.value = _flashState.value.copy(
                     isBusy = false,
                     busyStep = "",
-                    pendingPartition = partition,
-                    pendingStaged = res.getOrNull()
+                    deviceInfo = info,
+                    partitions = parts,
+                    stagedInspection = inspection,
+                    selectedPartition = suggested
                 )
             } else {
                 _flashState.value = _flashState.value.copy(
                     isBusy = false,
                     busyStep = "",
+                    deviceInfo = info,
+                    partitions = parts,
                     statusMessage = res.exceptionOrNull()?.message ?: "镜像准备失败"
                 )
             }
         }
     }
 
-    fun dismissFlashConfirm() {
-        val staged = _flashState.value.pendingStaged
-        if (staged != null) {
-            runCatching { java.io.File(staged.filePath).delete() }
+    fun selectTargetPartition(partition: PartitionInfo) {
+        _flashState.value = _flashState.value.copy(selectedPartition = partition)
+    }
+
+    fun switchSelectedPartitionSlot(targetSlot: String) {
+        val current = _flashState.value.selectedPartition ?: return
+        val match = _flashState.value.partitions.firstOrNull {
+            it.baseName == current.baseName && it.slot == targetSlot
+        } ?: return
+        _flashState.value = _flashState.value.copy(selectedPartition = match)
+    }
+
+    fun setAutoBackup(enabled: Boolean) {
+        _flashState.value = _flashState.value.copy(autoBackupBeforeFlash = enabled)
+    }
+
+    fun requestFlashConfirm() {
+        if (_flashState.value.stagedInspection != null && _flashState.value.selectedPartition != null) {
+            _flashState.value = _flashState.value.copy(showFlashConfirmDialog = true)
         }
-        _flashState.value = _flashState.value.copy(pendingPartition = null, pendingStaged = null)
+    }
+
+    fun dismissFlashConfirmDialog() {
+        _flashState.value = _flashState.value.copy(showFlashConfirmDialog = false)
+    }
+
+    fun clearStagedImage() {
+        val path = _flashState.value.stagedInspection?.staged?.filePath
+        if (!path.isNullOrEmpty()) {
+            runCatching { File(path).delete() }
+        }
+        _flashState.value = _flashState.value.copy(
+            stagedInspection = null,
+            selectedPartition = null,
+            showFlashConfirmDialog = false
+        )
     }
 
     fun confirmAndFlash() {
-        val part = _flashState.value.pendingPartition ?: return
-        val staged = _flashState.value.pendingStaged ?: return
+        val part = _flashState.value.selectedPartition ?: return
+        val staged = _flashState.value.stagedInspection?.staged ?: return
         val autoBackup = _flashState.value.autoBackupBeforeFlash
 
         _flashState.value = _flashState.value.copy(
             isBusy = true,
             busyStep = "准备刷入 ${part.name}...",
-            pendingPartition = null,
-            pendingStaged = null
+            stagedInspection = null,
+            selectedPartition = null,
+            showFlashConfirmDialog = false
         )
 
         viewModelScope.launch(Dispatchers.IO) {
@@ -542,5 +782,16 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearGuardMessage() {
         _guardMessage.value = null
+    }
+
+    override fun onCleared() {
+        detachMonitorClient()
+        if (!_flashState.value.isBusy) {
+            val path = _flashState.value.stagedInspection?.staged?.filePath
+            if (!path.isNullOrEmpty()) {
+                runCatching { File(path).delete() }
+            }
+        }
+        super.onCleared()
     }
 }

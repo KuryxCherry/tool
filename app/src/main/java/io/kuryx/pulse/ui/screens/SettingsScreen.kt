@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -51,9 +52,11 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     val stealth by viewModel.stealthStatus.collectAsStateWithLifecycle()
-    val calibration by viewModel.calibration.collectAsStateWithLifecycle()
-    val overlayCfg by viewModel.overlayConfig.collectAsStateWithLifecycle()
+    val monitorConfig by viewModel.monitorConfig.collectAsStateWithLifecycle()
+    val calibration = monitorConfig.calibration
+    val overlayCfg = monitorConfig.overlayConfig
     val xposedStatus by viewModel.xposedStatus.collectAsStateWithLifecycle()
+    val guardConfig by viewModel.guardConfig.collectAsStateWithLifecycle()
     val guardBusy by viewModel.guardBusy.collectAsStateWithLifecycle()
     val guardMessage by viewModel.guardMessage.collectAsStateWithLifecycle()
 
@@ -138,6 +141,27 @@ fun SettingsScreen(
                             }
                         }
                     }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("划卡自动回冻（可选，默认关闭）", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = "开启后，在 Pulse 内启动的已追踪应用划卡退出时自动重新冻结",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = guardConfig.autoRefreezeEnabled,
+                            onCheckedChange = { viewModel.setAutoRefreezeEnabled(it) }
+                        )
+                    }
                 }
             }
         }
@@ -162,31 +186,125 @@ fun SettingsScreen(
                             tint = MaterialTheme.colorScheme.onPrimaryContainer
                         )
                         Text(
-                            text = "环境隐蔽自检",
+                            text = "低占用与环境隐蔽自检",
                             style = MaterialTheme.typography.titleLargeEmphasized,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
                     }
                     StealthItemRow(
-                        label = "无常驻 Root 守护进程",
-                        detail = if (stealth.rootWorkerRunning) "仅当前活跃采样会话占用单条 su 管道" else "空闲态零 su 进程"
+                        label = "独立轻量监测进程 (:monitor)",
+                        detail = "日用采样与游戏悬浮窗运行于独立 :monitor 进程，不加载 Compose 界面、图标缓存与 LSPosed 桥接"
+                    )
+                    StealthItemRow(
+                        label = "日用零 Root · 息屏零唤醒",
+                        detail = "日用监测纯走系统 BatteryManager 与息屏硬件库仑计差值，零 su 进程、零 dumpsys"
+                    )
+                    StealthItemRow(
+                        label = "游戏按需 Root 通道",
+                        detail = if (stealth.rootWorkerRunning) {
+                            "当前游戏悬浮窗活跃，占用单条按需 su 管道；关闭悬浮窗即刻释放"
+                        } else {
+                            "未开启游戏悬浮窗时零 su 驻留"
+                        }
                     )
                     StealthItemRow(
                         label = "单域 LSPosed 注入",
                         detail = "仅声明 system 作用域，不向任何三方或敏感应用进程注入代码"
                     )
                     StealthItemRow(
-                        label = "无外部载荷落地",
-                        detail = "未向 /data/local/tmp 或系统分区释放任何二进制文件"
+                        label = "无外部载荷与监听端口",
+                        detail = "未向 /data/local/tmp 释放二进制，零 Socket 监听、零 AccessibilityService"
                     )
                     StealthItemRow(
-                        label = "无本地端口与无障碍监听",
-                        detail = "零 Socket 监听、零 AccessibilityService、文件读写全走系统 SAF"
+                        label = "帧率与前台识别通道",
+                        detail = "${stealth.fpsSourceLabel} · ${if (stealth.usingUsageStats) "使用情况访问（免 Root）" else "仅整机统计（建议授使用情况访问）"}"
                     )
-                    StealthItemRow(
-                        label = "当前帧率与前台识别通道",
-                        detail = "${stealth.fpsSourceLabel} · ${if (stealth.usingUsageStats) "使用情况访问（免 Root）" else "按需窗口焦点回退"}"
+                }
+            }
+        }
+
+        item {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.extraLarge,
+                color = MaterialTheme.colorScheme.surfaceContainer
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text("日用常驻监测设置", style = MaterialTheme.typography.titleMediumEmphasized)
+
+                    Text(
+                        text = "日用亮屏采样周期",
+                        style = MaterialTheme.typography.labelLarge
                     )
+                    val dailyIntervals = listOf(3000L to "3s", 5000L to "5s", 10000L to "10s")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)
+                    ) {
+                        dailyIntervals.forEachIndexed { idx, (ms, label) ->
+                            val shapes = when (idx) {
+                                0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                                dailyIntervals.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                                else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                            }
+                            ToggleButton(
+                                checked = monitorConfig.dailyIntervalMs == ms,
+                                onCheckedChange = {
+                                    viewModel.updateMonitorConfig { cfg -> cfg.copy(dailyIntervalMs = ms) }
+                                },
+                                shapes = shapes,
+                                colors = toggleColors,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(label)
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("通知栏显示实时功耗", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = "默认关闭，保持静默通知以避免周期刷新唤醒 SystemUI",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = monitorConfig.showPowerInNotification,
+                            onCheckedChange = { checked ->
+                                viewModel.updateMonitorConfig { it.copy(showPowerInNotification = checked) }
+                            }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("开机自动恢复日用监测", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = "仅在日用监测已开启时，开机完成后自动拉起轻量统计",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = monitorConfig.startDailyOnBoot,
+                            onCheckedChange = { checked ->
+                                viewModel.updateMonitorConfig { it.copy(startDailyOnBoot = checked) }
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -205,13 +323,13 @@ fun SettingsScreen(
 
                     PermissionRow(
                         title = "悬浮窗显示权限",
-                        subtitle = "用于在游戏中展示帧率、功耗与计时胶囊",
+                        subtitle = "用于在游戏中展示帧率、功耗与点按记录胶囊",
                         granted = hasOverlayPermission,
                         onGrant = onRequestOverlayPermission
                     )
                     PermissionRow(
                         title = "应用使用情况访问",
-                        subtitle = "授予后识别前台软件无需轮询系统窗口，更省电隐蔽",
+                        subtitle = "授予后日用监测可按前台软件统计耗电且零 Root 轮询",
                         granted = hasUsagePermission,
                         onGrant = onRequestUsagePermission
                     )

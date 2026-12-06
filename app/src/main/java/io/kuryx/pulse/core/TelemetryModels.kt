@@ -26,13 +26,23 @@ data class CalibrationConfig(
 )
 
 data class OverlayConfig(
-    val enabled: Boolean = true,
+    val enabled: Boolean = false,
     val compactMode: Boolean = true,
     val locked: Boolean = false,
     val alpha: Float = 0.88f,
     val textScale: Float = 1.0f,
     val posX: Int = 48,
     val posY: Int = 180
+)
+
+data class MonitorConfig(
+    val dailyEnabled: Boolean = false,
+    val dailyIntervalMs: Long = 3000L,
+    val startDailyOnBoot: Boolean = false,
+    val showPowerInNotification: Boolean = false,
+    val gameIntervalMs: Long = 1000L,
+    val calibration: CalibrationConfig = CalibrationConfig(),
+    val overlayConfig: OverlayConfig = OverlayConfig()
 )
 
 data class HardwareCapabilities(
@@ -76,6 +86,33 @@ data class AppPowerStat(
     val avgFps: Double,
     val lastSeenMs: Long
 )
+
+data class DailyPowerSummary(
+    val trackingSinceMs: Long = 0L,
+    val lastUnplugMs: Long = 0L,
+    val lastUnplugPercent: Int = 0,
+    val screenOnSeconds: Double = 0.0,
+    val screenOnEnergyMwh: Double = 0.0,
+    val screenOnSampleCount: Int = 0,
+    val screenOnPeakPowerW: Double = 0.0,
+    val screenOffSeconds: Double = 0.0,
+    val screenOffEnergyMwh: Double = 0.0,
+    val screenOffMah: Double = 0.0,
+    val maxBatteryTempC: Double = 0.0,
+    val recentPowerPoints: List<Double> = emptyList()
+) {
+    val screenOnAvgPowerW: Double
+        get() = if (screenOnSeconds > 0.1) (screenOnEnergyMwh * 3.6) / screenOnSeconds else 0.0
+
+    val screenOffAvgPowerW: Double
+        get() = if (screenOffSeconds > 1.0) (screenOffEnergyMwh * 3.6) / screenOffSeconds else 0.0
+
+    val screenOffAvgCurrentMa: Double
+        get() = if (screenOffSeconds > 1.0) (screenOffMah * 3600.0) / screenOffSeconds else 0.0
+
+    val totalEnergyMwh: Double
+        get() = screenOnEnergyMwh + screenOffEnergyMwh
+}
 
 data class BenchmarkSample(
     val elapsedSec: Float,
@@ -123,6 +160,10 @@ data class StealthStatus(
     val overlayVisible: Boolean = false,
     val usingUsageStats: Boolean = false,
     val fpsSourceLabel: String = FpsSourceType.UNAVAILABLE.label,
+    val separateMonitorProcess: Boolean = true,
+    val dailyZeroRoot: Boolean = true,
+    val dailyActive: Boolean = false,
+    val gameOverlayActive: Boolean = false,
     val zeroResidentDaemon: Boolean = true,
     val zeroTmpPayload: Boolean = true,
     val zeroOpenSocket: Boolean = true,
@@ -161,4 +202,21 @@ data class StagedImage(
     val displayName: String,
     val sizeBytes: Long,
     val sha256: String
+)
+
+enum class ImageMatchConfidence(val label: String) {
+    HEADER_AND_NAME("魔数与文件名双重匹配"),
+    HEADER("镜像头魔数识别"),
+    FILENAME("文件名匹配"),
+    MANUAL("未自动识别，请手动选择")
+}
+
+data class ImageInspection(
+    val staged: StagedImage,
+    val detectedTypeLabel: String,
+    val isSparseImage: Boolean,
+    val suggestedBaseName: String?,
+    val suggestedSlot: String?,
+    val confidence: ImageMatchConfidence,
+    val candidateBaseNames: List<String> = emptyList()
 )

@@ -9,12 +9,118 @@ import java.util.Locale
 class TelemetryStore(context: Context) {
 
     private val prefs = context.getSharedPreferences("pulse_prefs", Context.MODE_PRIVATE)
-    private val sessionsDir = File(context.filesDir, "sessions").apply { mkdirs() }
-    private val backupsDir = File(context.filesDir, "backups").apply { mkdirs() }
-    private val appStatsFile = File(context.filesDir, "app_power_stats.json")
+    private val filesDir = context.filesDir.apply { mkdirs() }
+    private val sessionsDir = File(filesDir, "sessions").apply { mkdirs() }
+    private val backupsDir = File(filesDir, "backups").apply { mkdirs() }
+    private val monitorConfigFile = File(filesDir, "monitor_config.json")
+    private val dailySummaryFile = File(filesDir, "daily_summary.json")
+    private val appStatsFile = File(filesDir, "app_power_stats.json")
     private val backupsManifestFile = File(backupsDir, "manifest.json")
 
-    fun loadCalibration(): CalibrationConfig {
+    fun loadMonitorConfig(): MonitorConfig {
+        if (monitorConfigFile.exists()) {
+            val parsed = runCatching {
+                val obj = JSONObject(monitorConfigFile.readText())
+                val calObj = obj.optJSONObject("calibration")
+                val ovObj = obj.optJSONObject("overlayConfig")
+
+                val unitName = calObj?.optString("currentUnitMode", CurrentUnitMode.AUTO.name)
+                    ?: CurrentUnitMode.AUTO.name
+                val unitMode = runCatching { CurrentUnitMode.valueOf(unitName) }
+                    .getOrDefault(CurrentUnitMode.AUTO)
+
+                val gameInterval = obj.optLong("gameIntervalMs", 1000L).coerceIn(500L, 2000L)
+                val calibration = CalibrationConfig(
+                    currentUnitMode = unitMode,
+                    cellMultiplier = (calObj?.optInt("cellMultiplier", 1) ?: 1).coerceIn(1, 2),
+                    invertCurrentSign = calObj?.optBoolean("invertCurrentSign", false) ?: false,
+                    sampleIntervalMs = (calObj?.optLong("sampleIntervalMs", gameInterval) ?: gameInterval)
+                        .coerceIn(500L, 5000L)
+                )
+
+                val overlay = OverlayConfig(
+                    enabled = ovObj?.optBoolean("enabled", false) ?: false,
+                    compactMode = ovObj?.optBoolean("compactMode", true) ?: true,
+                    locked = ovObj?.optBoolean("locked", false) ?: false,
+                    alpha = (ovObj?.optDouble("alpha", 0.88) ?: 0.88).toFloat().coerceIn(0.35f, 1.0f),
+                    textScale = (ovObj?.optDouble("textScale", 1.0) ?: 1.0).toFloat().coerceIn(0.8f, 1.4f),
+                    posX = ovObj?.optInt("posX", 48) ?: 48,
+                    posY = ovObj?.optInt("posY", 180) ?: 180
+                )
+
+                MonitorConfig(
+                    dailyEnabled = obj.optBoolean("dailyEnabled", false),
+                    dailyIntervalMs = obj.optLong("dailyIntervalMs", 3000L).coerceIn(3000L, 10000L),
+                    startDailyOnBoot = obj.optBoolean("startDailyOnBoot", false),
+                    showPowerInNotification = obj.optBoolean("showPowerInNotification", false),
+                    gameIntervalMs = gameInterval,
+                    calibration = calibration,
+                    overlayConfig = overlay
+                )
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+
+        val legacyCal = loadLegacyCalibration()
+        val legacyOverlay = loadLegacyOverlayConfig()
+        val migrated = MonitorConfig(
+            dailyEnabled = false,
+            dailyIntervalMs = 3000L,
+            startDailyOnBoot = false,
+            showPowerInNotification = false,
+            gameIntervalMs = legacyCal.sampleIntervalMs.coerceIn(500L, 2000L),
+            calibration = legacyCal,
+            overlayConfig = legacyOverlay.copy(enabled = false)
+        )
+        saveMonitorConfig(migrated)
+        return migrated
+    }
+
+    fun saveMonitorConfig(config: MonitorConfig) {
+        runCatching {
+            val calObj = JSONObject().apply {
+                put("currentUnitMode", config.calibration.currentUnitMode.name)
+                put("cellMultiplier", config.calibration.cellMultiplier.coerceIn(1, 2))
+                put("invertCurrentSign", config.calibration.invertCurrentSign)
+                put("sampleIntervalMs", config.calibration.sampleIntervalMs.coerceIn(500L, 5000L))
+            }
+            val ovObj = JSONObject().apply {
+                put("enabled", config.overlayConfig.enabled)
+                put("compactMode", config.overlayConfig.compactMode)
+                put("locked", config.overlayConfig.locked)
+                put("alpha", config.overlayConfig.alpha.coerceIn(0.35f, 1.0f).toDouble())
+                put("textScale", config.overlayConfig.textScale.coerceIn(0.8f, 1.4f).toDouble())
+                put("posX", config.overlayConfig.posX)
+                put("posY", config.overlayConfig.posY)
+            }
+            val root = JSONObject().apply {
+                put("dailyEnabled", config.dailyEnabled)
+                put("dailyIntervalMs", config.dailyIntervalMs.coerceIn(3000L, 10000L))
+                put("startDailyOnBoot", config.startDailyOnBoot)
+                put("showPowerInNotification", config.showPowerInNotification)
+                put("gameIntervalMs", config.gameIntervalMs.coerceIn(500L, 2000L))
+                put("calibration", calObj)
+                put("overlayConfig", ovObj)
+            }
+            atomicWriteText(monitorConfigFile, root.toString())
+        }
+    }
+
+    fun loadCalibration(): CalibrationConfig = loadMonitorConfig().calibration
+
+    fun saveCalibration(config: CalibrationConfig) {
+        val cur = loadMonitorConfig()
+        saveMonitorConfig(cur.copy(calibration = config))
+    }
+
+    fun loadOverlayConfig(): OverlayConfig = loadMonitorConfig().overlayConfig
+
+    fun saveOverlayConfig(config: OverlayConfig) {
+        val cur = loadMonitorConfig()
+        saveMonitorConfig(cur.copy(overlayConfig = config))
+    }
+
+    private fun loadLegacyCalibration(): CalibrationConfig {
         val modeName = prefs.getString("cal_unit", CurrentUnitMode.AUTO.name) ?: CurrentUnitMode.AUTO.name
         val mode = runCatching { CurrentUnitMode.valueOf(modeName) }.getOrDefault(CurrentUnitMode.AUTO)
         return CalibrationConfig(
@@ -25,18 +131,9 @@ class TelemetryStore(context: Context) {
         )
     }
 
-    fun saveCalibration(config: CalibrationConfig) {
-        prefs.edit()
-            .putString("cal_unit", config.currentUnitMode.name)
-            .putInt("cal_cells", config.cellMultiplier.coerceIn(1, 2))
-            .putBoolean("cal_invert", config.invertCurrentSign)
-            .putLong("cal_interval", config.sampleIntervalMs.coerceIn(500L, 5000L))
-            .apply()
-    }
-
-    fun loadOverlayConfig(): OverlayConfig {
+    private fun loadLegacyOverlayConfig(): OverlayConfig {
         return OverlayConfig(
-            enabled = prefs.getBoolean("ov_enabled", true),
+            enabled = false,
             compactMode = prefs.getBoolean("ov_compact", true),
             locked = prefs.getBoolean("ov_locked", false),
             alpha = prefs.getFloat("ov_alpha", 0.88f).coerceIn(0.35f, 1.0f),
@@ -46,16 +143,59 @@ class TelemetryStore(context: Context) {
         )
     }
 
-    fun saveOverlayConfig(config: OverlayConfig) {
-        prefs.edit()
-            .putBoolean("ov_enabled", config.enabled)
-            .putBoolean("ov_compact", config.compactMode)
-            .putBoolean("ov_locked", config.locked)
-            .putFloat("ov_alpha", config.alpha)
-            .putFloat("ov_scale", config.textScale)
-            .putInt("ov_x", config.posX)
-            .putInt("ov_y", config.posY)
-            .apply()
+    fun loadDailySummary(): DailyPowerSummary {
+        if (!dailySummaryFile.exists()) return DailyPowerSummary()
+        return runCatching {
+            val obj = JSONObject(dailySummaryFile.readText())
+            val ptsArr = obj.optJSONArray("recentPowerPoints") ?: JSONArray()
+            val points = ArrayList<Double>(ptsArr.length())
+            for (i in 0 until ptsArr.length()) {
+                points.add(ptsArr.optDouble(i, 0.0))
+            }
+            DailyPowerSummary(
+                trackingSinceMs = obj.optLong("trackingSinceMs", 0L),
+                lastUnplugMs = obj.optLong("lastUnplugMs", 0L),
+                lastUnplugPercent = obj.optInt("lastUnplugPercent", 0),
+                screenOnSeconds = obj.optDouble("screenOnSeconds", 0.0),
+                screenOnEnergyMwh = obj.optDouble("screenOnEnergyMwh", 0.0),
+                screenOnSampleCount = obj.optInt("screenOnSampleCount", 0),
+                screenOnPeakPowerW = obj.optDouble("screenOnPeakPowerW", 0.0),
+                screenOffSeconds = obj.optDouble("screenOffSeconds", 0.0),
+                screenOffEnergyMwh = obj.optDouble("screenOffEnergyMwh", 0.0),
+                screenOffMah = obj.optDouble("screenOffMah", 0.0),
+                maxBatteryTempC = obj.optDouble("maxBatteryTempC", 0.0),
+                recentPowerPoints = points.takeLast(90)
+            )
+        }.getOrDefault(DailyPowerSummary())
+    }
+
+    fun saveDailySummary(summary: DailyPowerSummary) {
+        runCatching {
+            val ptsArr = JSONArray()
+            summary.recentPowerPoints.takeLast(90).forEach { ptsArr.put(it) }
+            val obj = JSONObject().apply {
+                put("trackingSinceMs", summary.trackingSinceMs)
+                put("lastUnplugMs", summary.lastUnplugMs)
+                put("lastUnplugPercent", summary.lastUnplugPercent)
+                put("screenOnSeconds", summary.screenOnSeconds)
+                put("screenOnEnergyMwh", summary.screenOnEnergyMwh)
+                put("screenOnSampleCount", summary.screenOnSampleCount)
+                put("screenOnPeakPowerW", summary.screenOnPeakPowerW)
+                put("screenOffSeconds", summary.screenOffSeconds)
+                put("screenOffEnergyMwh", summary.screenOffEnergyMwh)
+                put("screenOffMah", summary.screenOffMah)
+                put("maxBatteryTempC", summary.maxBatteryTempC)
+                put("recentPowerPoints", ptsArr)
+            }
+            atomicWriteText(dailySummaryFile, obj.toString())
+        }
+    }
+
+    fun clearDailySummary() {
+        runCatching {
+            dailySummaryFile.delete()
+            File(filesDir, "${dailySummaryFile.name}.tmp").delete()
+        }
     }
 
     fun loadAppStats(): Map<String, AppPowerStat> {
@@ -98,12 +238,15 @@ class TelemetryStore(context: Context) {
                     put("lastSeenMs", s.lastSeenMs)
                 })
             }
-            appStatsFile.writeText(arr.toString())
+            atomicWriteText(appStatsFile, arr.toString())
         }
     }
 
     fun clearAppStats() {
-        runCatching { appStatsFile.delete() }
+        runCatching {
+            appStatsFile.delete()
+            File(filesDir, "${appStatsFile.name}.tmp").delete()
+        }
     }
 
     fun saveSession(session: BenchmarkSession) {
@@ -139,7 +282,7 @@ class TelemetryStore(context: Context) {
             }
             put("samples", arr)
         }
-        file.writeText(obj.toString())
+        atomicWriteText(file, obj.toString())
     }
 
     fun loadSessions(): List<BenchmarkSession> {
@@ -230,7 +373,7 @@ class TelemetryStore(context: Context) {
                     put("createdAtMs", e.createdAtMs)
                 })
             }
-            backupsManifestFile.writeText(arr.toString())
+            atomicWriteText(backupsManifestFile, arr.toString())
         }
     }
 
@@ -270,6 +413,17 @@ class TelemetryStore(context: Context) {
                 .append(fmt(s.avgFps, 1)).append('\n')
         }
         return sb.toString()
+    }
+
+    private fun atomicWriteText(target: File, content: String) {
+        val parent = target.parentFile ?: filesDir
+        parent.mkdirs()
+        val tmp = File(parent, "${target.name}.tmp")
+        tmp.writeText(content)
+        if (!tmp.renameTo(target)) {
+            target.writeText(content)
+            tmp.delete()
+        }
     }
 
     private fun fmt(v: Double, decimals: Int): String =

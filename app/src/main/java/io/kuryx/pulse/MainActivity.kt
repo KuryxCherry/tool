@@ -129,10 +129,19 @@ private fun PulseRootShell(viewModel: PulseViewModel = viewModel()) {
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                hasOverlayPermission = Settings.canDrawOverlays(context)
-                hasUsagePermission = ForegroundTracker(context).hasUsageStatsPermission()
-                viewModel.refreshUsagePermissionState()
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    viewModel.attachMonitorClient()
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    hasOverlayPermission = Settings.canDrawOverlays(context)
+                    hasUsagePermission = ForegroundTracker(context).hasUsageStatsPermission()
+                    viewModel.refreshUsagePermissionState()
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    viewModel.detachMonitorClient()
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -167,7 +176,7 @@ private fun PulseRootShell(viewModel: PulseViewModel = viewModel()) {
                 title = {
                     Text(
                         text = when (selectedTab) {
-                            0 -> "Pulse · 实时功耗与帧率"
+                            0 -> "Pulse · 日用与游戏功耗"
                             1 -> "功耗归因与游戏记录"
                             2 -> "应用管控 · 自启 / 清理 / 冻结"
                             3 -> "系统下分区刷写"
@@ -198,7 +207,9 @@ private fun PulseRootShell(viewModel: PulseViewModel = viewModel()) {
             0 -> MonitorScreen(
                 viewModel = viewModel,
                 hasOverlayPermission = hasOverlayPermission,
+                hasUsagePermission = hasUsagePermission,
                 onRequestOverlayPermission = openOverlaySettings,
+                onRequestUsagePermission = openUsageSettings,
                 modifier = Modifier.padding(innerPadding)
             )
             1 -> RecordsScreen(

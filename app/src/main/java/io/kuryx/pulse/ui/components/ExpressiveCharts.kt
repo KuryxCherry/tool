@@ -73,7 +73,8 @@ fun DualMetricSparkline(
     powerPoints: List<Double>,
     fpsPoints: List<Double>,
     modifier: Modifier = Modifier,
-    heightDp: Int = 148
+    heightDp: Int = 148,
+    showFps: Boolean = true
 ) {
     val powerColor = MaterialTheme.colorScheme.primary
     val fpsColor = MaterialTheme.colorScheme.tertiary
@@ -90,12 +91,18 @@ fun DualMetricSparkline(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 LegendDot(color = powerColor, label = "功耗 (W)")
-                LegendDot(color = fpsColor, label = "帧率 (FPS)")
+                if (showFps) {
+                    LegendDot(color = fpsColor, label = "帧率 (FPS)")
+                }
             }
             val maxW = powerPoints.maxOrNull() ?: 0.0
             val maxFps = fpsPoints.maxOrNull() ?: 0.0
             Text(
-                text = "峰值 ${"%.2f".format(maxW)}W · ${"%.0f".format(maxFps)}FPS",
+                text = if (showFps) {
+                    "峰值 ${"%.2f".format(maxW)}W · ${"%.0f".format(maxFps)}FPS"
+                } else {
+                    "峰值 ${"%.2f".format(maxW)}W"
+                },
                 style = MaterialTheme.typography.labelSmall.merge(
                     TextStyle(fontFeatureSettings = "tnum")
                 ),
@@ -168,7 +175,7 @@ fun DualMetricSparkline(
                 )
             }
 
-            if (fpsPoints.size >= 2) {
+            if (showFps && fpsPoints.size >= 2) {
                 val maxFps = (fpsPoints.maxOrNull() ?: 60.0).coerceAtLeast(60.0)
                 val fpsPath = Path()
                 val stepX = w / (fpsPoints.size - 1).coerceAtLeast(1)

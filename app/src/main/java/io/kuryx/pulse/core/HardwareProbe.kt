@@ -196,7 +196,8 @@ object HardwareProbe {
         rawCurrent: Long,
         rawVoltage: Long,
         statusRaw: String,
-        calibration: CalibrationConfig
+        calibration: CalibrationConfig,
+        seenMicroAmpHint: Boolean = false
     ): PowerComputation {
         val volts = when {
             rawVoltage > 100_000L -> rawVoltage / 1_000_000.0
@@ -207,7 +208,7 @@ object HardwareProbe {
         val useMicroAmps = when (calibration.currentUnitMode) {
             CurrentUnitMode.MICRO_AMP -> true
             CurrentUnitMode.MILLI_AMP -> false
-            CurrentUnitMode.AUTO -> abs(rawCurrent) > 10_000L || rawVoltage > 100_000L
+            CurrentUnitMode.AUTO -> abs(rawCurrent) >= 10_000L || rawVoltage > 100_000L || seenMicroAmpHint
         }
 
         val signedRaw = if (calibration.invertCurrentSign) -rawCurrent else rawCurrent

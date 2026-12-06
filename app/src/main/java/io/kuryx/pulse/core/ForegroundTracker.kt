@@ -21,6 +21,9 @@ class ForegroundTracker(private val context: Context) {
     @Volatile
     private var lastKnownPkg: String = ""
 
+    @Volatile
+    private var lastQueryMs: Long = 0L
+
     fun hasUsageStatsPermission(): Boolean {
         val ops = appOpsManager ?: return false
         val mode = ops.unsafeCheckOpNoThrow(
@@ -31,11 +34,18 @@ class ForegroundTracker(private val context: Context) {
         return mode == AppOpsManager.MODE_ALLOWED
     }
 
-    fun resolveForegroundFromUsageStats(lookbackMs: Long = 15_000L): String? {
+    fun resolveForegroundFromUsageStats(lookbackMs: Long = 30_000L): String? {
         if (!hasUsageStatsPermission()) return null
         val usm = usageStatsManager ?: return null
         val now = System.currentTimeMillis()
-        val events = usm.queryEvents(now - lookbackMs, now) ?: return lastKnownPkg.ifEmpty { null }
+        val prevQuery = lastQueryMs
+        val startMs = if (prevQuery <= 0L || (now - prevQuery) > 60_000L) {
+            (now - lookbackMs).coerceAtLeast(0L)
+        } else {
+            (prevQuery - 500L).coerceAtLeast(0L)
+        }
+        lastQueryMs = now
+        val events = usm.queryEvents(startMs, now) ?: return lastKnownPkg.ifEmpty { null }
         val event = UsageEvents.Event()
         var latestPkg = ""
         var latestTs = 0L
