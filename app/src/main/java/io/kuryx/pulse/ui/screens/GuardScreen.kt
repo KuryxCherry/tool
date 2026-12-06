@@ -107,6 +107,7 @@ fun GuardScreen(
     var infoDialogContent by remember { mutableStateOf<Pair<String, String>?>(null) }
     var pendingCriticalToggle by remember { mutableStateOf<Triple<GuardSubTab, String, String>?>(null) }
     var pendingSystemFreeze by remember { mutableStateOf<Pair<List<String>, List<String>>?>(null) }
+    var dismissedRiskBanner by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.refreshInstalledApps(force = false)
@@ -161,6 +162,18 @@ fun GuardScreen(
 
     val frozenCount = remember(installedApps) {
         installedApps.count { it.isFrozen }
+    }
+
+    val riskyActivePackages = remember(installedApps, guardConfig) {
+        installedApps
+            .asSequence()
+            .filter { app ->
+                !GuardContract.isProtectedCorePackage(app.packageName) &&
+                    (app.isXposedModule || GuardContract.isWarnInfrastructurePackage(app.packageName)) &&
+                    (app.packageName in guardConfig.autostartPackages || app.packageName in guardConfig.taskCleanupPackages)
+            }
+            .map { it.packageName }
+            .toList()
     }
 
     val visibleApps = remember(
@@ -239,6 +252,47 @@ fun GuardScreen(
                 onHotReload = { viewModel.hotReloadXposed() }
             )
 
+            if (riskyActivePackages.isNotEmpty() && !dismissedRiskBanner) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.extraLarge,
+                    color = MaterialTheme.colorScheme.tertiaryContainer
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Warning,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "检测到 ${riskyActivePackages.size} 个系统组件或 Xposed 模块在管控中，可能引发重试或冲突",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(onClick = { dismissedRiskBanner = true }) {
+                                Text("忽略")
+                            }
+                            TextButton(onClick = { viewModel.exemptGuardPackages(riskyActivePackages) }) {
+                                Text("一键豁免")
+                            }
+                        }
+                    }
+                }
+            }
+
             if (guardMessage != null) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Surface(
@@ -308,15 +362,32 @@ fun GuardScreen(
 
             when (selectedSubTab) {
                 GuardSubTab.AUTOSTART -> {
-                    MasterTogglePillCard(
-                        title = "使用「后台启动限制」",
-                        checked = guardConfig.autostartEnabled,
-                        onInfoClick = {
-                            infoDialogContent = "后台启动限制" to
-                                "开启后，仅对下方开启开关的应用生效。当被限制应用不在前台时，系统框架会拦截广播、服务和定时任务拉起其进程；你从桌面主动打开时正常放行。"
-                        },
-                        onCheckedChange = { viewModel.setAutostartEnabled(it) }
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MasterTogglePillCard(
+                            title = "使用「后台启动限制」",
+                            checked = guardConfig.autostartEnabled,
+                            onInfoClick = {
+                                infoDialogContent = "后台启动限制" to
+                                    "开启后，仅对下方开启开关的应用生效。当被限制应用不在前台时，系统框架会拦截广播、服务、ContentProvider 与定时任务拉起其进程；你从桌面主动打开时正常放行。"
+                            },
+                            onCheckedChange = { viewModel.setAutostartEnabled(it) }
+                        )
+                        SubToggleOptionCard(
+                            title = "同时限制链接启动",
+                            subtitle = if (guardConfig.autostartEnabled) {
+                                "拦截三方应用通过 URL 链接或跨应用跳转拉起已限制应用"
+                            } else {
+                                "需先开启上方「后台启动限制」总开关后生效"
+                            },
+                            checked = guardConfig.linkStartRestrictEnabled,
+                            enabled = guardConfig.autostartEnabled,
+                            onInfoClick = {
+                                infoDialogContent = "同时限制链接启动" to
+                                    "开启后，对下方已启用「后台启动限制」的应用，同步拦截其他三方应用通过 URL Scheme、网页 Deep Link 或跨应用 Activity 跳转将其拉起。从桌面图标、通知栏、系统设置、系统选择器、文件或拍照选取以及应用自身打开均正常放行。若某个应用需要被其他软件跳转唤起（例如支付或登录授权），关闭该应用的后台启动限制即可。"
+                            },
+                            onCheckedChange = { viewModel.setLinkStartRestrictEnabled(it) }
+                        )
+                    }
                 }
                 GuardSubTab.TASK_CLEANUP -> {
                     MasterTogglePillCard(
@@ -509,7 +580,7 @@ fun GuardScreen(
                                     checked = checked,
                                     isProtected = isProtected,
                                     onToggle = { next ->
-                                        if (next && app.packageName in GuardContract.WARN_SYSTEM_PACKAGES) {
+                                        if (next && (GuardContract.isWarnInfrastructurePackage(app.packageName) || app.isXposedModule)) {
                                             pendingCriticalToggle = Triple(GuardSubTab.AUTOSTART, app.packageName, app.label)
                                         } else {
                                             viewModel.toggleAutostartPackage(app.packageName, next)
@@ -524,7 +595,7 @@ fun GuardScreen(
                                     checked = checked,
                                     isProtected = isProtected,
                                     onToggle = { next ->
-                                        if (next && app.packageName in GuardContract.WARN_SYSTEM_PACKAGES) {
+                                        if (next && (GuardContract.isWarnInfrastructurePackage(app.packageName) || app.isXposedModule)) {
                                             pendingCriticalToggle = Triple(GuardSubTab.TASK_CLEANUP, app.packageName, app.label)
                                         } else {
                                             viewModel.toggleTaskCleanupPackage(app.packageName, next)
@@ -580,7 +651,10 @@ fun GuardScreen(
                         Button(
                             onClick = {
                                 val systemTargets = toFreezeList.filter { pkg ->
-                                    appsByPackage[pkg]?.isSystem == true
+                                    val info = appsByPackage[pkg]
+                                    info?.isSystem == true ||
+                                        info?.isXposedModule == true ||
+                                        GuardContract.isWarnInfrastructurePackage(pkg)
                                 }
                                 if (systemTargets.isNotEmpty()) {
                                     pendingSystemFreeze = toFreezeList to systemTargets
@@ -630,10 +704,10 @@ fun GuardScreen(
         AlertDialog(
             onDismissRequest = { pendingCriticalToggle = null },
             icon = { Icon(Icons.Rounded.Warning, contentDescription = null) },
-            title = { Text("系统关键组件提醒") },
+            title = { Text("系统组件或模块提醒") },
             text = {
                 Text(
-                    "「${critical.third}」(${critical.second}) 属于系统基础组件，开启强杀或后台拦截可能导致桌面、电话或系统界面异常。确认继续开启吗？",
+                    "「${critical.third}」(${critical.second}) 属于系统基础组件或 Xposed 模块，开启后台拦截或划卡强杀可能导致桌面、电话异常、模块失效或高频重试风暴。确认继续开启吗？",
                     style = MaterialTheme.typography.bodySmall
                 )
             },
@@ -664,14 +738,14 @@ fun GuardScreen(
             val label = appsByPackage[pkg]?.label ?: pkg
             "• $label ($pkg)"
         }
-        val extra = if (sysTargets.size > 5) "\n...等共 ${sysTargets.size} 个系统应用" else ""
+        val extra = if (sysTargets.size > 5) "\n...等共 ${sysTargets.size} 个受保护提醒项" else ""
         AlertDialog(
             onDismissRequest = { pendingSystemFreeze = null },
             icon = { Icon(Icons.Rounded.Warning, contentDescription = null) },
-            title = { Text("冻结包含系统应用") },
+            title = { Text("冻结包含系统组件或模块") },
             text = {
                 Text(
-                    "以下系统应用将被强杀并停用，冻结核心系统组件可能影响系统功能：\n\n$preview$extra",
+                    "以下系统组件或 Xposed 模块将被强杀并停用，冻结它们可能导致系统功能异常或模块失效：\n\n$preview$extra",
                     style = MaterialTheme.typography.bodySmall
                 )
             },
@@ -819,6 +893,70 @@ private fun MasterTogglePillCard(
 }
 
 @Composable
+private fun SubToggleOptionCard(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onInfoClick: () -> Unit,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = if (enabled) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    IconButton(onClick = onInfoClick, modifier = Modifier.size(28.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.Info,
+                            contentDescription = "说明",
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Switch(
+                checked = checked,
+                enabled = enabled,
+                onCheckedChange = onCheckedChange
+            )
+        }
+    }
+}
+
+@Composable
 private fun FreezeOverviewCard(
     frozenCount: Int,
     selectedCount: Int,
@@ -909,6 +1047,9 @@ private fun AppGuardSwitchRow(
                     if (app.isSystem) {
                         SmallTagBadge("系统")
                     }
+                    if (app.isXposedModule && !isProtected) {
+                        SmallTagBadge("模块")
+                    }
                     if (isProtected) {
                         SmallTagBadge("保护")
                     }
@@ -998,6 +1139,9 @@ private fun AppFreezeRow(
                     }
                     if (app.isSystem) {
                         SmallTagBadge("系统")
+                    }
+                    if (app.isXposedModule && !isProtected) {
+                        SmallTagBadge("模块")
                     }
                     if (isProtected) {
                         SmallTagBadge("保护")

@@ -172,6 +172,25 @@ fun SettingsScreen(
                             onCheckedChange = { viewModel.setAutoRefreezeEnabled(it) }
                         )
                     }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("详细拦截日志（调试用，默认关闭）", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = "默认静默拦截以降低 LSPosed 刷盘开销；开启后按 60 秒窗口限频汇总输出",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = guardConfig.verboseGuardLog,
+                            onCheckedChange = { viewModel.setVerboseGuardLog(it) }
+                        )
+                    }
                 }
             }
         }

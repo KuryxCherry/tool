@@ -8,15 +8,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Binder
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.os.SystemClock
 import android.os.UserHandle
 import android.util.Log
+import android.util.SparseArray
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
@@ -42,7 +45,33 @@ class PulseXposedEntry : XposedModule() {
         private const val ACTION_REVIVE_DAILY = "io.kuryx.pulse.ACTION_REVIVE_DAILY"
         private const val REVIVE_WINDOW_MS = 120_000L
         private const val MAX_REVIVES_PER_WINDOW = 3
+        private const val BLOCK_LOG_WINDOW_MS = 60_000L
+        private const val MAX_BLOCK_LOG_KEYS = 256
+        private const val START_ABORTED = 102
+        private const val PER_USER_RANGE = 100_000
+
+        private val STANDARD_PICKER_ACTIONS: Set<String> = Collections.unmodifiableSet(
+            HashSet<String>().apply {
+                add(Intent.ACTION_OPEN_DOCUMENT)
+                add(Intent.ACTION_GET_CONTENT)
+                add(Intent.ACTION_CREATE_DOCUMENT)
+                add(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                add(Intent.ACTION_PICK)
+                add(Intent.ACTION_CHOOSER)
+                add(Intent.ACTION_DELETE)
+                add("android.provider.action.PICK_IMAGES")
+                add("android.media.action.IMAGE_CAPTURE")
+                add("android.media.action.VIDEO_CAPTURE")
+                add("android.intent.action.INSTALL_PACKAGE")
+                add("android.intent.action.UNINSTALL_PACKAGE")
+            }
+        )
     }
+
+    private class BlockLogBucket(
+        var windowStartMs: Long,
+        var suppressedCount: Int = 0
+    )
 
     @Volatile
     private var hostClassLoader: ClassLoader? = null
@@ -63,6 +92,15 @@ class PulseXposedEntry : XposedModule() {
     private var autostartPackages: Set<String> = emptySet()
 
     @Volatile
+    private var linkStartRestrictEnabled: Boolean = false
+
+    @Volatile
+    private var cachedLauncherPackages: Set<String> = GuardContract.FALLBACK_LAUNCHER_PACKAGES
+
+    @Volatile
+    private var trustedCallerAppIds: Set<Int> = emptySet()
+
+    @Volatile
     private var taskCleanupEnabled: Boolean = false
 
     @Volatile
@@ -76,6 +114,9 @@ class PulseXposedEntry : XposedModule() {
 
     @Volatile
     private var dailyKeepAlive: Boolean = false
+
+    @Volatile
+    private var verboseGuardLog: Boolean = false
 
     @Volatile
     private var monitorProcessAlive: Boolean = false
@@ -109,8 +150,21 @@ class PulseXposedEntry : XposedModule() {
     private val activityTokens = ConcurrentHashMap<String, MutableSet<Int>>()
     private val lastActivityLaunchMs = ConcurrentHashMap<String, Long>()
     private val recentTaskEventsMs = ConcurrentHashMap<String, Long>()
+    private val blockLogBuckets = ConcurrentHashMap<String, BlockLogBucket>()
 
     // Reflection caches resolved lazily against host ClassLoader.
+    @Volatile
+    private var amsPidsField: Field? = null
+
+    @Volatile
+    private var pidMapSizeMethod: Method? = null
+
+    @Volatile
+    private var pidMapValueAtMethod: Method? = null
+
+    @Volatile
+    private var pidMapSparseArrayField: Field? = null
+
     @Volatile
     private var processRecordInfoField: Field? = null
 
@@ -143,6 +197,21 @@ class PulseXposedEntry : XposedModule() {
 
     @Volatile
     private var hostingGetTypeMethod: Method? = null
+
+    @Volatile
+    private var requestIntentField: Field? = null
+
+    @Volatile
+    private var requestActivityInfoField: Field? = null
+
+    @Volatile
+    private var requestCallingPackageField: Field? = null
+
+    @Volatile
+    private var requestCallingUidField: Field? = null
+
+    @Volatile
+    private var requestRealCallingUidField: Field? = null
 
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
         if (!param.isSystemServer) {
@@ -192,6 +261,7 @@ class PulseXposedEntry : XposedModule() {
         activityTokens.clear()
         lastActivityLaunchMs.clear()
         recentTaskEventsMs.clear()
+        blockLogBuckets.clear()
         hookHandles.clear()
 
         return true
@@ -238,6 +308,10 @@ class PulseXposedEntry : XposedModule() {
         }
 
         initWorker()
+        workerHandler?.post {
+            syncMonitorProcessAlive()
+            refreshTrustedCallersInternal()
+        }
         initRemotePreferences(isHotReload = true)
         installAllHooks(cl)
         logI("Hot reload completed in system_server")
@@ -256,7 +330,7 @@ class PulseXposedEntry : XposedModule() {
         try {
             val prefs = getRemotePreferences(GuardContract.PREF_GROUP)
             remotePrefs = prefs
-            reloadGuardConfig(prefs)
+            reloadGuardConfig(prefs, changedKey = null)
 
             val initialSeq = prefs.getLong(GuardContract.KEY_CMD_SEQ, 0L)
             synchronized(cmdLock) {
@@ -268,7 +342,7 @@ class PulseXposedEntry : XposedModule() {
             }
 
             val listener = SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
-                reloadGuardConfig(sp)
+                reloadGuardConfig(sp, changedKey = key)
                 if (key == GuardContract.KEY_CMD_SEQ || key == null) {
                     maybeDispatchFreezeCommand(sp)
                 }
@@ -280,11 +354,16 @@ class PulseXposedEntry : XposedModule() {
         }
     }
 
-    private fun reloadGuardConfig(prefs: SharedPreferences) {
+    private fun reloadGuardConfig(prefs: SharedPreferences, changedKey: String?) {
         autostartEnabled = prefs.getBoolean(GuardContract.KEY_AUTOSTART_ENABLED, false)
         autostartPackages = GuardContract.decodePackages(
             prefs.getString(GuardContract.KEY_AUTOSTART_PACKAGES, "")
         )
+        val prevLinkRestrict = linkStartRestrictEnabled
+        linkStartRestrictEnabled = prefs.getBoolean(GuardContract.KEY_LINK_START_RESTRICT_ENABLED, false)
+        if (!prevLinkRestrict && linkStartRestrictEnabled) {
+            refreshTrustedCallersAsync()
+        }
         taskCleanupEnabled = prefs.getBoolean(GuardContract.KEY_TASK_CLEANUP_ENABLED, false)
         taskCleanupPackages = GuardContract.decodePackages(
             prefs.getString(GuardContract.KEY_TASK_CLEANUP_PACKAGES, "")
@@ -293,9 +372,18 @@ class PulseXposedEntry : XposedModule() {
         autoRefreezePackages = GuardContract.decodePackages(
             prefs.getString(GuardContract.KEY_AUTO_REFREEZE_PACKAGES, "")
         )
+        verboseGuardLog = prefs.getBoolean(GuardContract.KEY_VERBOSE_GUARD_LOG, false)
+        if (!verboseGuardLog) {
+            blockLogBuckets.clear()
+        }
         val prevKeepAlive = dailyKeepAlive
         dailyKeepAlive = prefs.getBoolean(GuardContract.KEY_DAILY_KEEP_ALIVE, false)
-        if (dailyKeepAlive && !monitorProcessAlive && amsContext != null) {
+        val keepAliveJustEnabled = !prevKeepAlive && dailyKeepAlive
+        val shouldCheckRevive = dailyKeepAlive &&
+            amsContext != null &&
+            !monitorProcessAlive &&
+            (keepAliveJustEnabled || changedKey == null || changedKey == GuardContract.KEY_DAILY_KEEP_ALIVE)
+        if (shouldCheckRevive) {
             scheduleMonitorRevive(if (prevKeepAlive) "config_sync" else "keepalive_enabled", 2_500L)
         } else if (!dailyKeepAlive) {
             cancelPendingRevive()
@@ -326,6 +414,7 @@ class PulseXposedEntry : XposedModule() {
         installAmsHook(cl)
         installActivityUsageHook(cl)
         installProcessStartHooks(cl)
+        installActivityStartHook(cl)
         installMonitorProcessTrackHooks(cl)
         installRemoveTaskHook(cl)
         installNotifyTaskRemovedHook(cl)
@@ -580,9 +669,186 @@ class PulseXposedEntry : XposedModule() {
             return true
         }
 
-        val hostType = extractHostingType(hostingRecord)
-        logI("Blocked background start: pkg=$pkg, type=$hostType")
+        if (verboseGuardLog) {
+            val hostType = extractHostingType(hostingRecord)
+            logBlockedStartRateLimited(pkg, hostType)
+        }
         return false
+    }
+
+    private fun installActivityStartHook(cl: ClassLoader) {
+        try {
+            val starterClass = Class.forName("com.android.server.wm.ActivityStarter", false, cl)
+            val methods = starterClass.declaredMethods.filter { m ->
+                m.name == "executeRequest" &&
+                    m.parameterCount == 1 &&
+                    m.returnType == Int::class.javaPrimitiveType
+            }
+            if (methods.isEmpty()) {
+                logW("ActivityStarter.executeRequest not found")
+                return
+            }
+            for (method in methods) {
+                hookHandles += hook(method)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(XposedInterface.Hooker { chain ->
+                        if (!autostartEnabled || !linkStartRestrictEnabled) {
+                            return@Hooker chain.proceed()
+                        }
+                        val blocked = try {
+                            val request = chain.getArg(0)
+                            request != null && !shouldAllowActivityStart(request)
+                        } catch (t: Throwable) {
+                            logW("Error checking ActivityStarter.executeRequest", t)
+                            false
+                        }
+                        if (blocked) START_ABORTED else chain.proceed()
+                    })
+            }
+        } catch (t: Throwable) {
+            logE("Failed to install ActivityStarter hook", t)
+        }
+    }
+
+    private fun shouldAllowActivityStart(request: Any): Boolean {
+        if (!autostartEnabled || !linkStartRestrictEnabled) return true
+
+        val actInfoField = requestActivityInfoField ?: findFieldInHierarchy(request.javaClass, "activityInfo")?.also {
+            requestActivityInfoField = it
+        }
+        val activityInfo = actInfoField?.get(request) as? ActivityInfo
+
+        val intentField = requestIntentField ?: findFieldInHierarchy(request.javaClass, "intent")?.also {
+            requestIntentField = it
+        }
+        val intent = intentField?.get(request) as? Intent
+
+        val targetPkg = activityInfo?.packageName
+            ?.takeIf { it.isNotEmpty() }
+            ?: intent?.component?.packageName?.takeIf { it.isNotEmpty() }
+            ?: intent?.`package`?.takeIf { it.isNotEmpty() }
+            ?: return true
+
+        if (GuardContract.isProtectedCorePackage(targetPkg)) return true
+        if (targetPkg !in autostartPackages) return true
+
+        val activeTokens = activityTokens[targetPkg]
+        if (activeTokens != null && activeTokens.isNotEmpty()) {
+            return true
+        }
+
+        val action = intent?.action
+        if (action != null && (action in STANDARD_PICKER_ACTIONS || action.startsWith("android.settings."))) {
+            return true
+        }
+
+        val callingPkgField = requestCallingPackageField ?: findFieldInHierarchy(request.javaClass, "callingPackage")?.also {
+            requestCallingPackageField = it
+        }
+        val callingPkg = callingPkgField?.get(request) as? String
+
+        if (callingPkg == targetPkg) {
+            lastActivityLaunchMs[targetPkg] = SystemClock.elapsedRealtime()
+            return true
+        }
+
+        val callingUidField = requestCallingUidField ?: findFieldInHierarchy(request.javaClass, "callingUid")?.also {
+            requestCallingUidField = it
+        }
+        val realCallingUidField = requestRealCallingUidField ?: findFieldInHierarchy(request.javaClass, "realCallingUid")?.also {
+            requestRealCallingUidField = it
+        }
+
+        val rawCallingUid = (callingUidField?.get(request) as? Int) ?: -1
+        val rawRealCallingUid = (realCallingUidField?.get(request) as? Int) ?: -1
+        val effectiveCallingUid = when {
+            rawCallingUid >= 0 -> rawCallingUid
+            rawRealCallingUid >= 0 -> rawRealCallingUid
+            else -> Binder.getCallingUid()
+        }
+
+        val targetUid = activityInfo?.applicationInfo?.uid ?: -1
+        if (targetUid > 0 && (effectiveCallingUid == targetUid || rawRealCallingUid == targetUid)) {
+            lastActivityLaunchMs[targetPkg] = SystemClock.elapsedRealtime()
+            return true
+        }
+
+        val callingAppId = if (effectiveCallingUid >= 0) effectiveCallingUid % PER_USER_RANGE else -1
+        val realAppId = if (rawRealCallingUid >= 0) rawRealCallingUid % PER_USER_RANGE else -1
+        if ((callingAppId in 0 until Process.FIRST_APPLICATION_UID) ||
+            (realAppId in 0 until Process.FIRST_APPLICATION_UID)
+        ) {
+            lastActivityLaunchMs[targetPkg] = SystemClock.elapsedRealtime()
+            return true
+        }
+
+        val launchers = cachedLauncherPackages
+        val trustedAppIds = trustedCallerAppIds
+        if ((callingPkg != null && (callingPkg in launchers || callingPkg in GuardContract.TRUSTED_LINK_CALLER_PACKAGES)) ||
+            (callingAppId >= 0 && callingAppId in trustedAppIds) ||
+            (realAppId >= 0 && realAppId in trustedAppIds)
+        ) {
+            lastActivityLaunchMs[targetPkg] = SystemClock.elapsedRealtime()
+            return true
+        }
+
+        if (callingPkg.isNullOrEmpty() && effectiveCallingUid < 0 && rawRealCallingUid < 0) {
+            return true
+        }
+
+        if (verboseGuardLog) {
+            val callerLabel = callingPkg ?: "uid:$effectiveCallingUid"
+            val scheme = intent?.scheme
+            val detail = if (!scheme.isNullOrEmpty()) {
+                "linked-start($callerLabel,$scheme)"
+            } else {
+                "linked-start($callerLabel)"
+            }
+            logBlockedStartRateLimited(targetPkg, detail)
+        }
+        return false
+    }
+
+    private fun logBlockedStartRateLimited(pkg: String, hostType: String) {
+        val now = SystemClock.elapsedRealtime()
+        val key = "$pkg|$hostType"
+        if (blockLogBuckets.size >= MAX_BLOCK_LOG_KEYS && !blockLogBuckets.containsKey(key)) {
+            val iter = blockLogBuckets.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                synchronized(entry.value) {
+                    if (now - entry.value.windowStartMs >= BLOCK_LOG_WINDOW_MS) {
+                        iter.remove()
+                    }
+                }
+            }
+            if (blockLogBuckets.size >= MAX_BLOCK_LOG_KEYS) {
+                blockLogBuckets.clear()
+            }
+        }
+        val bucket = blockLogBuckets.computeIfAbsent(key) { BlockLogBucket(windowStartMs = 0L) }
+        var shouldLog = false
+        var suppressed = 0
+        synchronized(bucket) {
+            if (bucket.windowStartMs == 0L) {
+                bucket.windowStartMs = now
+                shouldLog = true
+            } else if (now - bucket.windowStartMs >= BLOCK_LOG_WINDOW_MS) {
+                suppressed = bucket.suppressedCount
+                bucket.suppressedCount = 0
+                bucket.windowStartMs = now
+                shouldLog = true
+            } else {
+                bucket.suppressedCount += 1
+            }
+        }
+        if (shouldLog) {
+            if (suppressed > 0) {
+                logI("Blocked background start: pkg=$pkg, type=$hostType (suppressed $suppressed repeats in last 60s)")
+            } else {
+                logI("Blocked background start: pkg=$pkg, type=$hostType")
+            }
+        }
     }
 
     private fun installRemoveTaskHook(cl: ClassLoader) {
@@ -806,6 +1072,10 @@ class PulseXposedEntry : XposedModule() {
             m.isAccessible = true
             forceStopMethod = m
         }
+        workerHandler?.post {
+            syncMonitorProcessAlive()
+            refreshTrustedCallersInternal()
+        }
     }
 
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
@@ -819,6 +1089,7 @@ class PulseXposedEntry : XposedModule() {
                 when (intent?.action) {
                     Intent.ACTION_USER_UNLOCKED,
                     Intent.ACTION_BOOT_COMPLETED -> {
+                        refreshTrustedCallersAsync()
                         if (dailyKeepAlive && !monitorProcessAlive) {
                             scheduleMonitorRevive("boot_unlocked", 4_000L)
                         }
@@ -833,7 +1104,14 @@ class PulseXposedEntry : XposedModule() {
         }
         val pkgReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                if (intent?.action == Intent.ACTION_PACKAGE_REPLACED &&
+                val action = intent?.action ?: return
+                if (action == Intent.ACTION_PACKAGE_ADDED ||
+                    action == Intent.ACTION_PACKAGE_REPLACED ||
+                    action == Intent.ACTION_PACKAGE_REMOVED
+                ) {
+                    refreshTrustedCallersAsync()
+                }
+                if (action == Intent.ACTION_PACKAGE_REPLACED &&
                     intent.data?.schemeSpecificPart == GuardContract.SELF_PACKAGE &&
                     dailyKeepAlive
                 ) {
@@ -849,7 +1127,9 @@ class PulseXposedEntry : XposedModule() {
             addAction(Intent.ACTION_SCREEN_ON)
         }
         val pkgFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
             addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
             addDataScheme("package")
         }
 
@@ -909,7 +1189,7 @@ class PulseXposedEntry : XposedModule() {
     }
 
     private fun reviveMonitorServiceInternal(reason: String) {
-        if (!dailyKeepAlive || monitorProcessAlive) return
+        if (!dailyKeepAlive || isMonitorProcessCurrentlyAlive()) return
         val ctx = amsContext ?: return
 
         val allowed = synchronized(reviveLock) {
@@ -960,6 +1240,134 @@ class PulseXposedEntry : XposedModule() {
         } finally {
             Binder.restoreCallingIdentity(token)
         }
+    }
+
+    private fun refreshTrustedCallersAsync() {
+        workerHandler?.post {
+            refreshTrustedCallersInternal()
+        }
+    }
+
+    private fun refreshTrustedCallersInternal() {
+        val ctx = amsContext ?: return
+        val token = Binder.clearCallingIdentity()
+        try {
+            val pm = ctx.packageManager
+            val launchers = HashSet<String>(GuardContract.FALLBACK_LAUNCHER_PACKAGES)
+            runCatching {
+                val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                val allHome = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.queryIntentActivities(homeIntent, PackageManager.ResolveInfoFlags.of(0L))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.queryIntentActivities(homeIntent, 0)
+                }
+                for (ri in allHome) {
+                    val pkg = ri.activityInfo?.packageName
+                    if (!pkg.isNullOrEmpty()) launchers.add(pkg)
+                }
+            }
+            cachedLauncherPackages = Collections.unmodifiableSet(launchers)
+
+            val appIds = HashSet<Int>()
+            val allTrusted = HashSet<String>(launchers.size + GuardContract.TRUSTED_LINK_CALLER_PACKAGES.size)
+            allTrusted.addAll(launchers)
+            allTrusted.addAll(GuardContract.TRUSTED_LINK_CALLER_PACKAGES)
+            for (pkg in allTrusted) {
+                val uid = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0L)).uid
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getApplicationInfo(pkg, 0).uid
+                    }
+                }.getOrNull() ?: continue
+                if (uid >= Process.FIRST_APPLICATION_UID) {
+                    appIds.add(uid % PER_USER_RANGE)
+                }
+            }
+            trustedCallerAppIds = Collections.unmodifiableSet(appIds)
+        } catch (t: Throwable) {
+            logW("Failed to refresh trusted link callers", t)
+        } finally {
+            Binder.restoreCallingIdentity(token)
+        }
+    }
+
+    private fun syncMonitorProcessAlive() {
+        val live = probeMonitorProcessAliveInAms() ?: return
+        monitorProcessAlive = live
+        if (live) {
+            cancelPendingRevive()
+        }
+    }
+
+    private fun isMonitorProcessCurrentlyAlive(): Boolean {
+        if (monitorProcessAlive) return true
+        val live = probeMonitorProcessAliveInAms()
+        if (live == true) {
+            monitorProcessAlive = true
+            cancelPendingRevive()
+            return true
+        }
+        return false
+    }
+
+    private fun probeMonitorProcessAliveInAms(): Boolean? {
+        val ams = amsInstance ?: return null
+        return runCatching {
+            val pidsField = amsPidsField ?: findFieldInHierarchy(ams.javaClass, "mPidsSelfLocked")?.also {
+                amsPidsField = it
+            } ?: return@runCatching null
+            val pidsSelfLocked = pidsField.get(ams) ?: return@runCatching null
+
+            val snapshot = ArrayList<Any>()
+            synchronized(pidsSelfLocked) {
+                val sizeMethod = pidMapSizeMethod ?: (
+                    runCatching {
+                        pidsSelfLocked.javaClass.getDeclaredMethod("size").apply { isAccessible = true }
+                    }.getOrNull() ?: runCatching {
+                        pidsSelfLocked.javaClass.getMethod("size").apply { isAccessible = true }
+                    }.getOrNull()
+                    )?.also { pidMapSizeMethod = it }
+
+                val valueAtMethod = pidMapValueAtMethod ?: (
+                    runCatching {
+                        pidsSelfLocked.javaClass.getDeclaredMethod("valueAt", Int::class.javaPrimitiveType)
+                            .apply { isAccessible = true }
+                    }.getOrNull() ?: runCatching {
+                        pidsSelfLocked.javaClass.getMethod("valueAt", Int::class.javaPrimitiveType)
+                            .apply { isAccessible = true }
+                    }.getOrNull()
+                    )?.also { pidMapValueAtMethod = it }
+
+                if (sizeMethod != null && valueAtMethod != null) {
+                    val size = (sizeMethod.invoke(pidsSelfLocked) as? Int) ?: 0
+                    for (i in 0 until size) {
+                        val pr = valueAtMethod.invoke(pidsSelfLocked, i)
+                        if (pr != null) snapshot.add(pr)
+                    }
+                } else {
+                    val mapField = pidMapSparseArrayField ?: findFieldInHierarchy(
+                        pidsSelfLocked.javaClass,
+                        "mPidMap"
+                    )?.also { pidMapSparseArrayField = it } ?: return@runCatching null
+                    val sparse = mapField.get(pidsSelfLocked) as? SparseArray<*> ?: return@runCatching null
+                    val size = sparse.size()
+                    for (i in 0 until size) {
+                        val pr = sparse.valueAt(i)
+                        if (pr != null) snapshot.add(pr)
+                    }
+                }
+            }
+
+            for (pr in snapshot) {
+                if (extractProcessName(pr) == MONITOR_PROCESS_NAME) {
+                    return@runCatching true
+                }
+            }
+            false
+        }.getOrNull()
     }
 
     private fun ensureAmsFromProcessList(processList: Any?) {
@@ -1083,6 +1491,10 @@ class PulseXposedEntry : XposedModule() {
     }
 
     private fun clearReflectionCaches() {
+        amsPidsField = null
+        pidMapSizeMethod = null
+        pidMapValueAtMethod = null
+        pidMapSparseArrayField = null
         processRecordInfoField = null
         processRecordNameField = null
         activityRecordPkgField = null
@@ -1094,6 +1506,11 @@ class PulseXposedEntry : XposedModule() {
         hostingIsTypeActivityMethod = null
         hostingIsTopAppMethod = null
         hostingGetTypeMethod = null
+        requestIntentField = null
+        requestActivityInfoField = null
+        requestCallingPackageField = null
+        requestCallingUidField = null
+        requestRealCallingUidField = null
     }
 
     private fun logI(msg: String) {

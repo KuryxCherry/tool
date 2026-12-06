@@ -5,7 +5,7 @@
 ## 隐蔽性与轻量化设计
 
 - 零常驻 Root 守护进程：关闭监测即彻底销毁 Root Shell 进程，不写入 `/data/local/tmp` 或系统分区，不开通任何本地 Socket/HTTP 端口。
-- 单域 LSPosed 架构：基于现代 `libxposed` API 101/102（支持 API 102 热重载），仅声明 `system`（`system_server`）静态作用域，不注入任何三方应用进程；核心框架内仅安装 5 处精准 Hook 点，不托管任何后台守护或隐私日志服务。
+- 单域 LSPosed 架构：基于现代 `libxposed` API 101/102（支持 API 102 热重载），仅声明 `system`（`system_server`）静态作用域，不注入任何三方应用进程；核心框架内仅安装精准 Hook 点，默认静默拦截，不托管任何后台守护或隐私日志服务。
 - 零第三方冗余库：不依赖 `libsu`、Room、Hilt 或网络库，仅通过原生 `ProcessBuilder("su")` 管道和 `mksh` 内建 `read` 零派生读取硬件节点；应用配置通过 `libxposed` 官方 `RemotePreferences` 同步。
 - 零无障碍监听与极低干扰悬浮窗：不使用 AccessibilityService，文件选取与导出全程走系统 SAF；悬浮窗采用原生轻量 `LinearLayout` 渲染并支持锁定穿透防误触。
 
@@ -14,7 +14,7 @@
 1. 应用功耗统计（W）：读取电池电流与电压节点，结合当前前台应用包名记录平均功耗、峰值功耗、耗电量（mWh）与亮屏时长，支持单位自动探测与双电芯倍率校准，并支持导出 CSV。
 2. 悬浮窗定时帧率测试：优先读取内核 DRM `measured_fps` 节点（或回退到仅测试期间按需启用的 `SurfaceFlinger --timestats`），支持定时/手动录制并计算均帧、1% Low 帧、能效比（FPS/W）与温度峰值，支持导出 CSV。
 3. 应用管控（LSPosed + Root 双用，默认全空按需手选）：
-   - 后台启动限制：在 `system_server` `ProcessList.startProcessLocked` 精准拦截未处于前台的应用后台自启与链式唤醒，用户主动打开时直接放行。
+   - 后台启动限制：在 `system_server` `ProcessList.startProcessLocked` 精准拦截未处于前台的应用后台自启与链式唤醒，并可选在 `ActivityStarter.executeRequest` 同步拦截三方应用通过 URL 链接或跨应用跳转拉起已限制应用，用户从桌面、通知与系统选择器打开时正常放行。
    - 任务清理（划卡强杀）：在最近任务划掉卡片或一键清理时异步强杀对应应用的全部后台进程，避免 WM 全局锁死锁。
    - 应用冻结与划卡回冻：支持多选批量冻结/解冻（三方及系统应用均可筛选，内置核心包防误操作保护与系统应用确认弹窗），支持一键解冻并启动及划卡自动回冻；未激活 LSPosed 时冻结操作自动回退为单次 Root 执行。
 4. 系统内安全刷写镜像：按需唤醒单次 `su` 探测设备槽位与 `/dev/block/by-name` 分区，刷入前支持自动备份当前分区并计算 SHA-256，写入后强制回读字节级 SHA-256 校验。

@@ -13,10 +13,12 @@ data class XposedBridgeStatus(
 data class GuardConfig(
     val autostartEnabled: Boolean = false,
     val autostartPackages: Set<String> = emptySet(),
+    val linkStartRestrictEnabled: Boolean = false,
     val taskCleanupEnabled: Boolean = false,
     val taskCleanupPackages: Set<String> = emptySet(),
     val autoRefreezeEnabled: Boolean = false,
-    val autoRefreezePackages: Set<String> = emptySet()
+    val autoRefreezePackages: Set<String> = emptySet(),
+    val verboseGuardLog: Boolean = false
 )
 
 data class ManagedAppInfo(
@@ -26,7 +28,8 @@ data class ManagedAppInfo(
     val isFrozen: Boolean,
     val isStopped: Boolean,
     val hasLauncher: Boolean,
-    val uid: Int
+    val uid: Int,
+    val isXposedModule: Boolean = false
 )
 
 enum class GuardSubTab(val label: String) {

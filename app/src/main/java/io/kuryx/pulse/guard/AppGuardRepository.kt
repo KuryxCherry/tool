@@ -31,8 +31,38 @@ object AppGuardRepository {
             if (!pkg.isNullOrBlank()) launcherPkgs.add(pkg)
         }
 
+        val xposedProviderPkgs = HashSet<String>()
+        runCatching {
+            val providerFlags = PackageManager.MATCH_DISABLED_COMPONENTS
+            val providers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryContentProviders(
+                    null,
+                    0,
+                    PackageManager.ComponentInfoFlags.of(providerFlags.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryContentProviders(null, 0, providerFlags)
+            }
+            for (pi in providers) {
+                val pkg = pi.packageName ?: continue
+                val auth = pi.authority.orEmpty()
+                val cls = pi.name.orEmpty()
+                val hasXposedAuth = auth.split(';').any { part ->
+                    part == "$pkg.XposedService" || part.endsWith(".XposedService")
+                }
+                if (hasXposedAuth ||
+                    cls == "io.github.libxposed.service.XposedProvider" ||
+                    cls.endsWith(".XposedServiceProvider")
+                ) {
+                    xposedProviderPkgs.add(pkg)
+                }
+            }
+        }
+
         val appFlags = PackageManager.MATCH_DISABLED_COMPONENTS or
-            PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS
+            PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS or
+            PackageManager.GET_META_DATA
         val apps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(appFlags.toLong()))
         } else {
@@ -56,6 +86,12 @@ object AppGuardRepository {
                 .getOrDefault(pkg)
                 .ifBlank { pkg }
 
+            val meta = app.metaData
+            val isXposedModule = (pkg in xposedProviderPkgs) ||
+                (meta?.getBoolean("xposedmodule", false) == true) ||
+                (meta?.getString("xposedmodule")?.equals("true", ignoreCase = true) == true) ||
+                (meta?.containsKey("xposedminversion") == true)
+
             result.add(
                 ManagedAppInfo(
                     packageName = pkg,
@@ -64,7 +100,8 @@ object AppGuardRepository {
                     isFrozen = isFrozen,
                     isStopped = isStopped,
                     hasLauncher = pkg in launcherPkgs,
-                    uid = app.uid
+                    uid = app.uid,
+                    isXposedModule = isXposedModule
                 )
             )
         }

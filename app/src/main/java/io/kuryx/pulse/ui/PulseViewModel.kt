@@ -758,6 +758,10 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         updateGuardConfig { it.copy(autostartEnabled = enabled) }
     }
 
+    fun setLinkStartRestrictEnabled(enabled: Boolean) {
+        updateGuardConfig { it.copy(linkStartRestrictEnabled = enabled) }
+    }
+
     fun toggleAutostartPackage(packageName: String, restrict: Boolean) {
         if (restrict && GuardContract.isProtectedCorePackage(packageName)) return
         updateGuardConfig { cfg ->
@@ -788,6 +792,22 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAutoRefreezeEnabled(enabled: Boolean) {
         updateGuardConfig { it.copy(autoRefreezeEnabled = enabled) }
+    }
+
+    fun setVerboseGuardLog(enabled: Boolean) {
+        updateGuardConfig { it.copy(verboseGuardLog = enabled) }
+    }
+
+    fun exemptGuardPackages(packages: Collection<String>) {
+        val toRemove = packages.map { it.trim() }.filterTo(HashSet()) { it.isNotEmpty() }
+        if (toRemove.isEmpty()) return
+        updateGuardConfig { cfg ->
+            cfg.copy(
+                autostartPackages = cfg.autostartPackages - toRemove,
+                taskCleanupPackages = cfg.taskCleanupPackages - toRemove
+            )
+        }
+        _guardMessage.value = "已豁免 ${toRemove.size} 个系统组件或 Xposed 模块"
     }
 
     fun toggleAutoRefreezePackage(packageName: String, enabled: Boolean) {

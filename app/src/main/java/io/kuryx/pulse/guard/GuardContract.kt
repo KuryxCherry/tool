@@ -10,6 +10,7 @@ object GuardContract {
 
     const val KEY_AUTOSTART_ENABLED = "autostart_enabled"
     const val KEY_AUTOSTART_PACKAGES = "autostart_packages"
+    const val KEY_LINK_START_RESTRICT_ENABLED = "link_start_restrict_enabled"
 
     const val KEY_TASK_CLEANUP_ENABLED = "task_cleanup_enabled"
     const val KEY_TASK_CLEANUP_PACKAGES = "task_cleanup_packages"
@@ -18,6 +19,7 @@ object GuardContract {
     const val KEY_AUTO_REFREEZE_PACKAGES = "auto_refreeze_packages"
 
     const val KEY_DAILY_KEEP_ALIVE = "daily_keep_alive"
+    const val KEY_VERBOSE_GUARD_LOG = "verbose_guard_log"
 
     const val KEY_CMD_SEQ = "freeze_cmd_seq"
     const val KEY_CMD_ACTION = "freeze_cmd_action"
@@ -35,13 +37,57 @@ object GuardContract {
         }
     )
 
+    val TRUSTED_LINK_CALLER_PACKAGES: Set<String> = Collections.unmodifiableSet(
+        HashSet<String>().apply {
+            add("android")
+            add("system")
+            add(SELF_PACKAGE)
+            add("com.android.systemui")
+            add("com.android.settings")
+            add("com.android.intentresolver")
+            add("com.google.android.intentresolver")
+            add("com.android.packageinstaller")
+            add("com.google.android.packageinstaller")
+            add("com.android.permissioncontroller")
+            add("com.google.android.permissioncontroller")
+            add("com.android.documentsui")
+            add("com.google.android.documentsui")
+            add("com.android.shell")
+        }
+    )
+
+    val FALLBACK_LAUNCHER_PACKAGES: Set<String> = Collections.unmodifiableSet(
+        HashSet<String>().apply {
+            add("com.android.launcher3")
+            add("com.android.launcher")
+            add("com.google.android.apps.nexuslauncher")
+            add("com.miui.home")
+            add("com.sec.android.app.launcher")
+            add("com.oppo.launcher")
+            add("com.huawei.android.launcher")
+        }
+    )
+
     val WARN_SYSTEM_PACKAGES: Set<String> = Collections.unmodifiableSet(
         HashSet<String>().apply {
             add("com.android.systemui")
             add("com.android.settings")
             add("com.android.phone")
             add("com.android.providers.settings")
+            add("com.android.providers.contacts")
+            add("com.android.providers.downloads")
+            add("com.android.providers.downloads.ui")
+            add("com.android.bookmarkprovider")
             add("com.android.launcher3")
+            add("com.android.inputmethod.latin")
+            add("com.android.deskclock")
+            add("nep.timeline.cirno")
+            add("org.lsposed.manager")
+            add("com.tsng.hidemyapplist")
+            add("io.github.magisk317.mipush")
+            add("org.rouyashiki.yukisu")
+            add("me.weishu.kernelsu")
+            add("com.topjohnwu.magisk")
         }
     )
 
@@ -53,6 +99,10 @@ object GuardContract {
 
     fun isProtectedCorePackage(pkg: String): Boolean {
         return pkg in PROTECTED_CORE_PACKAGES
+    }
+
+    fun isWarnInfrastructurePackage(pkg: String): Boolean {
+        return pkg in WARN_SYSTEM_PACKAGES
     }
 
     fun encodePackages(pkgs: Collection<String>): String {
