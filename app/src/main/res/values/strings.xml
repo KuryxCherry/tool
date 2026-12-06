@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Pulse</string>
+    <string name="notify_channel_name">性能与功耗监测</string>
+    <string name="notify_channel_desc">显示实时悬浮窗与定时帧率录制状态</string>
+    <string name="xposed_description">轻量功耗帧率监测、镜像刷写与系统框架级应用管控模块（自启动限制、划卡强杀、应用冻结）</string>
+</resources>

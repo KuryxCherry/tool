@@ -1,0 +1,210 @@
+@file:OptIn(ExperimentalMaterial3ExpressiveApi::class)
+
+package io.kuryx.pulse.ui.components
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.dp
+
+@Composable
+fun ExpressiveMetricTile(
+    title: String,
+    value: String,
+    subtitle: String,
+    accentColor: Color = MaterialTheme.colorScheme.primary,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = MaterialTheme.shapes.extraLarge,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.headlineSmallEmphasized.merge(
+                    TextStyle(fontFeatureSettings = "tnum")
+                ),
+                color = accentColor,
+                maxLines = 1
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+fun DualMetricSparkline(
+    powerPoints: List<Double>,
+    fpsPoints: List<Double>,
+    modifier: Modifier = Modifier,
+    heightDp: Int = 148
+) {
+    val powerColor = MaterialTheme.colorScheme.primary
+    val fpsColor = MaterialTheme.colorScheme.tertiary
+    val gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+
+    Column(modifier = modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LegendDot(color = powerColor, label = "功耗 (W)")
+                LegendDot(color = fpsColor, label = "帧率 (FPS)")
+            }
+            val maxW = powerPoints.maxOrNull() ?: 0.0
+            val maxFps = fpsPoints.maxOrNull() ?: 0.0
+            Text(
+                text = "峰值 ${"%.2f".format(maxW)}W · ${"%.0f".format(maxFps)}FPS",
+                style = MaterialTheme.typography.labelSmall.merge(
+                    TextStyle(fontFeatureSettings = "tnum")
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(heightDp.dp)
+        ) {
+            val w = size.width
+            val h = size.height
+            if (w <= 0f || h <= 0f) return@Canvas
+
+            for (i in 1..3) {
+                val y = h * (i / 4f)
+                drawLine(
+                    color = gridColor,
+                    start = Offset(0f, y),
+                    end = Offset(w, y),
+                    strokeWidth = 1.dp.toPx()
+                )
+            }
+
+            if (powerPoints.size >= 2) {
+                val maxPower = (powerPoints.maxOrNull() ?: 1.0).coerceAtLeast(2.0)
+                val path = Path()
+                val fillPath = Path()
+                val stepX = w / (powerPoints.size - 1).coerceAtLeast(1)
+
+                powerPoints.forEachIndexed { idx, value ->
+                    val x = idx * stepX
+                    val ratio = (value / maxPower).toFloat().coerceIn(0f, 1f)
+                    val y = h - ratio * (h * 0.86f) - h * 0.07f
+                    if (idx == 0) {
+                        path.moveTo(x, y)
+                        fillPath.moveTo(x, h)
+                        fillPath.lineTo(x, y)
+                    } else {
+                        path.lineTo(x, y)
+                        fillPath.lineTo(x, y)
+                    }
+                    if (idx == powerPoints.lastIndex) {
+                        fillPath.lineTo(x, h)
+                        fillPath.close()
+                    }
+                }
+
+                drawPath(
+                    path = fillPath,
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            powerColor.copy(alpha = 0.28f),
+                            powerColor.copy(alpha = 0.0f)
+                        )
+                    )
+                )
+                drawPath(
+                    path = path,
+                    color = powerColor,
+                    style = Stroke(
+                        width = 2.6.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
+                )
+            }
+
+            if (fpsPoints.size >= 2) {
+                val maxFps = (fpsPoints.maxOrNull() ?: 60.0).coerceAtLeast(60.0)
+                val fpsPath = Path()
+                val stepX = w / (fpsPoints.size - 1).coerceAtLeast(1)
+                fpsPoints.forEachIndexed { idx, value ->
+                    val x = idx * stepX
+                    val ratio = (value / maxFps).toFloat().coerceIn(0f, 1f)
+                    val y = h - ratio * (h * 0.86f) - h * 0.07f
+                    if (idx == 0) fpsPath.moveTo(x, y) else fpsPath.lineTo(x, y)
+                }
+                drawPath(
+                    path = fpsPath,
+                    color = fpsColor,
+                    style = Stroke(
+                        width = 2.2.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LegendDot(color: Color, label: String) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Canvas(modifier = Modifier.size(8.dp)) {
+            drawCircle(color = color)
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}

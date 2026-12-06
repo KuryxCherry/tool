@@ -1,0 +1,207 @@
+package io.kuryx.pulse.core
+
+import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.Closeable
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+data class CommandResult(
+    val exitCode: Int,
+    val stdout: String,
+    val stderr: String
+) {
+    val isSuccess: Boolean get() = exitCode == 0
+}
+
+object RootPipe {
+
+    private val partitionNameRegex = Regex("^[a-zA-Z0-9_-]{1,64}$")
+
+    fun isValidPartitionName(name: String): Boolean = partitionNameRegex.matches(name)
+
+    fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+    fun runOnce(command: String, timeoutMs: Long = 30_000L): CommandResult {
+        var process: Process? = null
+        return try {
+            process = ProcessBuilder("su")
+                .redirectErrorStream(false)
+                .start()
+
+            BufferedWriter(OutputStreamWriter(process.outputStream)).use { writer ->
+                writer.write(command)
+                writer.newLine()
+                writer.write("exit")
+                writer.newLine()
+                writer.flush()
+            }
+
+            val stdoutBuilder = StringBuilder()
+            val stderrBuilder = StringBuilder()
+
+            val outThread = Thread {
+                BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                    var line: String? = reader.readLine()
+                    while (line != null) {
+                        if (stdoutBuilder.isNotEmpty()) stdoutBuilder.append('\n')
+                        stdoutBuilder.append(line)
+                        line = reader.readLine()
+                    }
+                }
+            }
+            val errThread = Thread {
+                BufferedReader(InputStreamReader(process.errorStream)).use { reader ->
+                    var line: String? = reader.readLine()
+                    while (line != null) {
+                        if (stderrBuilder.isNotEmpty()) stderrBuilder.append('\n')
+                        stderrBuilder.append(line)
+                        line = reader.readLine()
+                    }
+                }
+            }
+            outThread.start()
+            errThread.start()
+
+            val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                outThread.join(1_000L)
+                errThread.join(1_000L)
+                CommandResult(-1, stdoutBuilder.toString(), "Command timeout after ${timeoutMs}ms")
+            } else {
+                outThread.join(1_500L)
+                errThread.join(1_500L)
+                CommandResult(process.exitValue(), stdoutBuilder.toString(), stderrBuilder.toString())
+            }
+        } catch (t: Throwable) {
+            CommandResult(-1, "", t.message ?: "Failed to invoke su")
+        } finally {
+            runCatching { process?.destroy() }
+        }
+    }
+
+    fun openSamplingShell(
+        capabilities: HardwareCapabilities,
+        enableTimestats: Boolean
+    ): SamplingShell? {
+        return try {
+            val shell = SamplingShell(capabilities, enableTimestats)
+            if (shell.ping()) shell else {
+                shell.close()
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    class SamplingShell internal constructor(
+        private val caps: HardwareCapabilities,
+        private val useTimestats: Boolean
+    ) : Closeable {
+
+        private val process: Process = ProcessBuilder("su")
+            .redirectErrorStream(true)
+            .start()
+        private val writer = BufferedWriter(OutputStreamWriter(process.outputStream))
+        private val reader = BufferedReader(InputStreamReader(process.inputStream))
+
+        @Volatile
+        private var closed = false
+
+        init {
+            if (useTimestats) {
+                sendRaw("dumpsys SurfaceFlinger --timestats -enable >/dev/null 2>&1 || true")
+            }
+        }
+
+        internal fun ping(): Boolean {
+            val token = "__PING_${UUID.randomUUID().toString().replace("-", "")}__"
+            sendRaw("echo $token")
+            while (true) {
+                val line = reader.readLine() ?: return false
+                if (line == token) return true
+            }
+        }
+
+        fun readSample(needForegroundFallback: Boolean): List<String> {
+            if (closed) return emptyList()
+            val marker = "__END_${System.nanoTime()}__"
+            val sb = StringBuilder()
+
+            // Pure mksh built-in `read` produces zero child process forks for sysfs nodes.
+            sb.append("CUR=''; VOL=''; ST=''; CAP=''; TMP=''; SOC=''; DRM='';\n")
+            if (caps.currentPath.isNotEmpty()) {
+                sb.append("read CUR < ").append(shellQuote(caps.currentPath)).append(" 2>/dev/null || true\n")
+            }
+            if (caps.voltagePath.isNotEmpty()) {
+                sb.append("read VOL < ").append(shellQuote(caps.voltagePath)).append(" 2>/dev/null || true\n")
+            }
+            if (caps.statusPath.isNotEmpty()) {
+                sb.append("read ST < ").append(shellQuote(caps.statusPath)).append(" 2>/dev/null || true\n")
+            }
+            if (caps.capacityPath.isNotEmpty()) {
+                sb.append("read CAP < ").append(shellQuote(caps.capacityPath)).append(" 2>/dev/null || true\n")
+            }
+            if (caps.tempPath.isNotEmpty()) {
+                sb.append("read TMP < ").append(shellQuote(caps.tempPath)).append(" 2>/dev/null || true\n")
+            }
+            if (caps.thermalPath.isNotEmpty()) {
+                sb.append("read SOC < ").append(shellQuote(caps.thermalPath)).append(" 2>/dev/null || true\n")
+            }
+            if (caps.drmFpsPath.isNotEmpty()) {
+                sb.append("read DRM < ").append(shellQuote(caps.drmFpsPath)).append(" 2>/dev/null || true\n")
+            }
+            sb.append("echo \"SYSFS|\$CUR|\$VOL|\$ST|\$CAP|\$TMP|\$SOC|\$DRM\"\n")
+
+            if (useTimestats) {
+                sb.append("dumpsys SurfaceFlinger --timestats -dump -clear 2>/dev/null | grep -E '^(totalFrames|jankyFrames|statsStart|statsEnd|displayRefreshRate|renderRate) =' || true\n")
+            }
+            if (needForegroundFallback) {
+                sb.append("dumpsys window displays 2>/dev/null | grep -E 'mCurrentFocus=|mFocusedApp=' | head -n 2 || true\n")
+            }
+            sb.append("echo ").append(marker)
+
+            synchronized(this) {
+                if (closed) return emptyList()
+                sendRaw(sb.toString())
+                val lines = ArrayList<String>(12)
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line == marker) break
+                    lines.add(line)
+                }
+                return lines
+            }
+        }
+
+        private fun sendRaw(cmd: String) {
+            writer.write(cmd)
+            writer.newLine()
+            writer.flush()
+        }
+
+        override fun close() {
+            if (closed) return
+            closed = true
+            runCatching {
+                synchronized(this) {
+                    if (useTimestats) {
+                        sendRaw("dumpsys SurfaceFlinger --timestats -disable >/dev/null 2>&1 || true")
+                    }
+                    sendRaw("exit")
+                }
+            }
+            runCatching { writer.close() }
+            runCatching { reader.close() }
+            runCatching {
+                if (!process.waitFor(1_200L, TimeUnit.MILLISECONDS)) {
+                    process.destroyForcibly()
+                }
+            }
+        }
+    }
+}
