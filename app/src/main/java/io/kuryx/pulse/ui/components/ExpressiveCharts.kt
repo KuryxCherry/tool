@@ -3,14 +3,18 @@
 package io.kuryx.pulse.ui.components
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -18,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -27,6 +32,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
+import io.kuryx.pulse.core.FrameTimeBucket
 import java.util.Locale
 
 data class ChartSeries(
@@ -353,6 +359,80 @@ private fun formatSeriesVal(v: Double): String {
         v >= 100.0 -> String.format(Locale.US, "%.0f", v)
         v >= 10.0 -> String.format(Locale.US, "%.1f", v)
         else -> String.format(Locale.US, "%.2f", v)
+    }
+}
+
+@Composable
+fun FrameTimeDistributionBar(
+    buckets: List<FrameTimeBucket>,
+    modifier: Modifier = Modifier
+) {
+    if (buckets.isEmpty()) return
+    val colors = listOf(
+        Color(0xFF34D399),
+        Color(0xFF2DD4BF),
+        MaterialTheme.colorScheme.primary,
+        Color(0xFFFBBF24),
+        Color(0xFFFB923C),
+        Color(0xFFEF5350)
+    )
+    val nonZero = buckets.mapIndexedNotNull { idx, b ->
+        if (b.ratioPct > 0.0) idx to b else null
+    }
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (nonZero.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(12.dp)
+                    .clip(RoundedCornerShape(6.dp)),
+                horizontalArrangement = Arrangement.spacedBy(1.5.dp)
+            ) {
+                nonZero.forEach { (idx, b) ->
+                    Box(
+                        modifier = Modifier
+                            .weight(b.ratioPct.toFloat().coerceAtLeast(0.5f))
+                            .fillMaxHeight()
+                            .background(colors[idx % colors.size])
+                    )
+                }
+            }
+        }
+
+        buckets.chunked(2).forEachIndexed { rowIdx, pair ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                pair.forEachIndexed { colIdx, b ->
+                    val colorIdx = rowIdx * 2 + colIdx
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Canvas(modifier = Modifier.size(8.dp)) {
+                            drawCircle(color = colors[colorIdx % colors.size])
+                        }
+                        Text(
+                            text = String.format(Locale.US, "%s %.1f%% (%d)", b.label, b.ratioPct, b.count),
+                            style = MaterialTheme.typography.labelSmall.merge(
+                                TextStyle(fontFeatureSettings = "tnum")
+                            ),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                }
+                if (pair.size == 1) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
     }
 }
 

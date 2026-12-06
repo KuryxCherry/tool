@@ -15,6 +15,27 @@ object HardwareProbe {
         val perCore: Map<Int, Pair<Long, Long>>
     )
 
+    data class ProcMemSnapshot(
+        val pid: Int = 0,
+        val procRssMb: Double = 0.0,
+        val procThreads: Int = 0,
+        val sysMemTotalMb: Double = 0.0,
+        val sysMemAvailMb: Double = 0.0
+    )
+
+    data class RawThreadStat(
+        val tid: Int,
+        val name: String,
+        val ticks: Long,
+        val cpuCore: Int
+    )
+
+    data class ThreadStatSnapshot(
+        val pid: Int,
+        val elapsedMs: Long,
+        val threads: Map<Int, RawThreadStat>
+    )
+
     data class KfasTickData(
         val enabled: Boolean = false,
         val active: Boolean = false,
@@ -87,6 +108,9 @@ object HardwareProbe {
             done
             [ -r /sys/kernel/kfas/status ] && echo "KFAS=/sys/kernel/kfas"
             dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | head -n 5 | grep -q 'SurfaceFlinger TimeStats' && echo "TS=1" || true
+            PG=${'$'}(getconf PAGESIZE 2>/dev/null || echo 4096)
+            CK=${'$'}(getconf CLK_TCK 2>/dev/null || echo 100)
+            echo "SYSCONF=${'$'}PG|${'$'}CK"
         """.trimIndent()
 
         val result = RootPipe.runOnce(script, timeoutMs = 8_000L)
@@ -125,6 +149,8 @@ object HardwareProbe {
         var gpuBusyPath = ""
         var kfasDir = ""
         var timestatsAvailable = false
+        var pageSizeKb = 4
+        var clkTck = 100
 
         for (line in lines) {
             when {
@@ -205,6 +231,13 @@ object HardwareProbe {
                     kfasDir = line.removePrefix("KFAS=").trim()
                 }
                 line == "TS=1" -> timestatsAvailable = true
+                line.startsWith("SYSCONF=") -> {
+                    val parts = line.removePrefix("SYSCONF=").split("|")
+                    val pgBytes = parts.getOrNull(0)?.trim()?.toIntOrNull() ?: 4096
+                    val ck = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: 100
+                    pageSizeKb = ((pgBytes / 1024).takeIf { it > 0 } ?: 4).coerceIn(4, 64)
+                    clkTck = (ck.takeIf { it > 0 } ?: 100).coerceIn(50, 1000)
+                }
             }
         }
 
@@ -239,7 +272,9 @@ object HardwareProbe {
             cpuClusters = sortedClusters,
             gpuFreqPath = gpuFreqPath,
             gpuBusyPath = gpuBusyPath,
-            kfasDir = kfasDir
+            kfasDir = kfasDir,
+            pageSizeKb = pageSizeKb,
+            clkTck = clkTck
         )
     }
 
@@ -369,6 +404,100 @@ object HardwareProbe {
             if (cTotal > 0L) (cActive * 100.0 / cTotal).coerceIn(0.0, 100.0) else 0.0
         }
         return totalPct to clusterPcts
+    }
+
+    fun parseProcMemLine(lines: List<String>, pageSizeKb: Int = 4): ProcMemSnapshot {
+        val memLine = lines.firstOrNull { it.startsWith("MEM|") } ?: return ProcMemSnapshot()
+        val parts = memLine.split("|", limit = 5)
+        val pid = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: 0
+        val memTotalKb = parts.getOrNull(2)?.trim()?.toLongOrNull() ?: 0L
+        val memAvailKb = parts.getOrNull(3)?.trim()?.toLongOrNull() ?: 0L
+        val pstat = parts.getOrNull(4).orEmpty()
+
+        var threads = 0
+        var rssMb = 0.0
+        if (pstat.isNotEmpty()) {
+            val rp = pstat.lastIndexOf(')')
+            if (rp > 0 && rp + 2 < pstat.length) {
+                val rest = pstat.substring(rp + 2).trim().split(whitespaceRegex)
+                threads = rest.getOrNull(17)?.toIntOrNull() ?: 0
+                val rssPages = rest.getOrNull(21)?.toLongOrNull() ?: 0L
+                if (rssPages > 0L) {
+                    rssMb = (rssPages * pageSizeKb.coerceAtLeast(4)) / 1024.0
+                }
+            }
+        }
+
+        return ProcMemSnapshot(
+            pid = pid,
+            procRssMb = rssMb,
+            procThreads = threads,
+            sysMemTotalMb = memTotalKb / 1024.0,
+            sysMemAvailMb = memAvailKb / 1024.0
+        )
+    }
+
+    fun parseThreadStatLines(
+        lines: List<String>,
+        pid: Int,
+        elapsedMs: Long
+    ): ThreadStatSnapshot? {
+        if (pid <= 0) return null
+        val map = LinkedHashMap<Int, RawThreadStat>()
+        for (raw in lines) {
+            if (!raw.startsWith("TH|")) continue
+            val parts = raw.split("|", limit = 5)
+            val tid = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: continue
+            val name = parts.getOrNull(2)?.trim().orEmpty()
+            val ticks = parts.getOrNull(3)?.trim()?.toLongOrNull() ?: continue
+            val cpuCore = parts.getOrNull(4)?.trim()?.toIntOrNull() ?: -1
+            if (cpuCore >= 0) {
+                map[tid] = RawThreadStat(
+                    tid = tid,
+                    name = name,
+                    ticks = ticks,
+                    cpuCore = cpuCore
+                )
+            }
+        }
+        return if (map.isEmpty()) null else ThreadStatSnapshot(pid = pid, elapsedMs = elapsedMs, threads = map)
+    }
+
+    fun computeTopHotThreads(
+        prev: ThreadStatSnapshot?,
+        curr: ThreadStatSnapshot?,
+        clkTck: Int = 100,
+        limit: Int = 5
+    ): List<HotThreadSample> {
+        if (prev == null || curr == null || prev.pid != curr.pid || curr.pid <= 0) {
+            return emptyList()
+        }
+        val dtSec = (curr.elapsedMs - prev.elapsedMs) / 1000.0
+        if (dtSec < 0.15 || dtSec > 15.0) return emptyList()
+
+        val denom = clkTck.coerceIn(50, 1000).toDouble() * dtSec
+        val hot = ArrayList<HotThreadSample>()
+        for ((tid, c) in curr.threads) {
+            val p = prev.threads[tid] ?: continue
+            val dTicks = (c.ticks - p.ticks).coerceAtLeast(0L)
+            if (dTicks <= 0L) continue
+            val cpuPct = (dTicks * 100.0 / denom).coerceIn(0.0, 100.0)
+            if (cpuPct >= 0.5) {
+                hot.add(
+                    HotThreadSample(
+                        tid = tid,
+                        name = c.name.ifBlank { "tid-$tid" },
+                        cpuPct = cpuPct,
+                        cpuCore = c.cpuCore
+                    )
+                )
+            }
+        }
+        return hot.sortedByDescending { it.cpuPct }.take(limit)
+    }
+
+    fun resolveCoreClusterLabel(cpuCore: Int, clusters: List<CpuClusterInfo>): String {
+        return clusters.firstOrNull { cpuCore in it.relatedCpus }?.shortLabel ?: "C$cpuCore"
     }
 
     fun parseKfasStatusLines(lines: List<String>): KfasTickData? {

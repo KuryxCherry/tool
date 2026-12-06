@@ -18,6 +18,18 @@ enum class RebootMode(val label: String, val arg: String) {
     RECOVERY("重启到 Recovery", "recovery")
 }
 
+enum class HudViewMode(val label: String) {
+    COMPACT("精简胶囊"),
+    STANDARD("硬件扩展"),
+    DETAILED("详细面板");
+
+    fun next(): HudViewMode = when (this) {
+        COMPACT -> STANDARD
+        STANDARD -> DETAILED
+        DETAILED -> COMPACT
+    }
+}
+
 data class CalibrationConfig(
     val currentUnitMode: CurrentUnitMode = CurrentUnitMode.AUTO,
     val cellMultiplier: Int = 1,
@@ -28,6 +40,7 @@ data class CalibrationConfig(
 data class OverlayConfig(
     val enabled: Boolean = false,
     val compactMode: Boolean = true,
+    val viewMode: HudViewMode = if (compactMode) HudViewMode.COMPACT else HudViewMode.STANDARD,
     val locked: Boolean = false,
     val alpha: Float = 0.88f,
     val textScale: Float = 1.0f,
@@ -83,7 +96,44 @@ data class HardwareCapabilities(
     val cpuClusters: List<CpuClusterInfo> = emptyList(),
     val gpuFreqPath: String = "",
     val gpuBusyPath: String = "",
-    val kfasDir: String = ""
+    val kfasDir: String = "",
+    val pageSizeKb: Int = 4,
+    val clkTck: Int = 100
+)
+
+data class HotThreadSample(
+    val tid: Int,
+    val name: String,
+    val cpuPct: Double,
+    val cpuCore: Int
+)
+
+data class ThreadBenchmarkSummary(
+    val name: String,
+    val sampleCount: Int,
+    val avgCpuPct: Double,
+    val peakCpuPct: Double,
+    val primaryCore: Int,
+    val clusterDist: String,
+    val highLoadRatioPct: Double
+)
+
+data class FrameTimeBucket(
+    val label: String,
+    val count: Int,
+    val ratioPct: Double
+)
+
+data class FrameHitchEvent(
+    val elapsedSec: Float,
+    val fps: Double,
+    val frameTimeMs: Double,
+    val powerW: Double,
+    val socTempC: Double,
+    val cpuThrottled: Boolean,
+    val gpuFreqMhz: Int,
+    val procRssMb: Double,
+    val topThread: String
 )
 
 data class TelemetrySample(
@@ -98,6 +148,7 @@ data class TelemetrySample(
     val gpuTempC: Double = 0.0,
     val skinTempC: Double = 0.0,
     val fps: Double = 0.0,
+    val frameTimeMs: Double = 0.0,
     val jankFrames: Int = 0,
     val foregroundPkg: String = "",
     val foregroundLabel: String = "",
@@ -109,6 +160,12 @@ data class TelemetrySample(
     val cpuClusterLoadPct: List<Double> = emptyList(),
     val gpuFreqMhz: Int = 0,
     val gpuLoadPct: Double = 0.0,
+    val procPid: Int = 0,
+    val procRssMb: Double = 0.0,
+    val procThreads: Int = 0,
+    val sysMemTotalMb: Double = 0.0,
+    val sysMemAvailMb: Double = 0.0,
+    val topThreads: List<HotThreadSample> = emptyList(),
     val schedActive: Boolean = false,
     val schedMode: String = "",
     val schedTargetFps: Int = 0,
@@ -200,6 +257,7 @@ data class BenchmarkSample(
     val socTempC: Double,
     val foregroundPkg: String,
     val jankFrames: Int = 0,
+    val frameTimeMs: Double = 0.0,
     val gpuTempC: Double = 0.0,
     val skinTempC: Double = 0.0,
     val cpuLoadPct: Double = 0.0,
@@ -208,6 +266,10 @@ data class BenchmarkSample(
     val cpuClusterLoadPct: List<Double> = emptyList(),
     val gpuFreqMhz: Int = 0,
     val gpuLoadPct: Double = 0.0,
+    val procRssMb: Double = 0.0,
+    val procThreads: Int = 0,
+    val sysMemAvailMb: Double = 0.0,
+    val topThreads: List<HotThreadSample> = emptyList(),
     val schedPerf: Int = 0,
     val schedBottleneck: String = "",
     val schedCritBusyPct: Int = 0,
@@ -242,6 +304,17 @@ data class BenchmarkSession(
     val fpsStdDev: Double = 0.0,
     val severeDropRatioPct: Double = 0.0,
     val totalJankFrames: Int = 0,
+    val avgFrameTimeMs: Double = 0.0,
+    val p50FrameTimeMs: Double = 0.0,
+    val p90FrameTimeMs: Double = 0.0,
+    val p95FrameTimeMs: Double = 0.0,
+    val p99FrameTimeMs: Double = 0.0,
+    val maxFrameTimeMs: Double = 0.0,
+    val frameTimeStdDevMs: Double = 0.0,
+    val frameTimeBuckets: List<FrameTimeBucket> = emptyList(),
+    val stutterCount: Int = 0,
+    val severeStutterCount: Int = 0,
+    val hitchEvents: List<FrameHitchEvent> = emptyList(),
     val powerStdDevW: Double = 0.0,
     val totalEnergyMwh: Double = 0.0,
     val avgBatteryTempC: Double = 0.0,
@@ -255,6 +328,13 @@ data class BenchmarkSession(
     val peakGpuFreqMhz: Int = 0,
     val avgGpuLoadPct: Double = 0.0,
     val peakGpuLoadPct: Double = 0.0,
+    val avgProcRssMb: Double = 0.0,
+    val peakProcRssMb: Double = 0.0,
+    val minProcRssMb: Double = 0.0,
+    val rssDeltaMb: Double = 0.0,
+    val avgProcThreads: Double = 0.0,
+    val minSysMemAvailMb: Double = 0.0,
+    val hotThreads: List<ThreadBenchmarkSummary> = emptyList(),
     val hasSchedulerTelemetry: Boolean = false,
     val schedulerMode: String = "",
     val avgSchedPerf: Double = 0.0,

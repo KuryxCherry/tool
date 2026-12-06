@@ -32,13 +32,18 @@ import io.kuryx.pulse.core.DailyHistoryRecord
 import io.kuryx.pulse.core.DailyPowerSummary
 import io.kuryx.pulse.core.ForegroundTracker
 import io.kuryx.pulse.core.FpsSourceType
+import io.kuryx.pulse.core.FrameHitchEvent
+import io.kuryx.pulse.core.FrameTimeBucket
 import io.kuryx.pulse.core.HardwareCapabilities
 import io.kuryx.pulse.core.HardwareProbe
+import io.kuryx.pulse.core.HotThreadSample
+import io.kuryx.pulse.core.HudViewMode
 import io.kuryx.pulse.core.KeepAliveHelper
 import io.kuryx.pulse.core.MonitorConfig
 import io.kuryx.pulse.core.RootPipe
 import io.kuryx.pulse.core.TelemetrySample
 import io.kuryx.pulse.core.TelemetryStore
+import io.kuryx.pulse.core.ThreadBenchmarkSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -54,6 +59,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 class MonitorService : Service() {
@@ -780,6 +786,9 @@ class MonitorService : Service() {
             var prevElapsedMs = SystemClock.elapsedRealtime()
             var tickCount = 0
             var prevCpuStat: HardwareProbe.CpuStatSnapshot? = null
+            var prevThreadStat: HardwareProbe.ThreadStatSnapshot? = null
+            var lastThreadSampleElapsedMs = 0L
+            var lastTopThreads: List<HotThreadSample> = emptyList()
 
             while (isActive && gameOverlayActive && (isScreenOn || recActive)) {
                 val intervalMs = monitorConfig.gameIntervalMs.coerceIn(500L, 2000L)
@@ -796,27 +805,58 @@ class MonitorService : Service() {
                     val nowMs = System.currentTimeMillis()
                     val hasUsage = tracker.hasUsageStatsPermission()
                     val needFocusFallback = shell != null && !hasUsage && (tickCount % 2 == 1)
+                    val preFgPkg = if (hasUsage) {
+                        tracker.resolveForegroundFromUsageStats() ?: tracker.currentPackage()
+                    } else {
+                        tracker.currentPackage()
+                    }
+                    val wantsThreads = recActive || monitorConfig.overlayConfig.viewMode == HudViewMode.DETAILED
+                    if (!wantsThreads) {
+                        prevThreadStat = null
+                        lastThreadSampleElapsedMs = 0L
+                        lastTopThreads = emptyList()
+                    }
+                    val collectThreads = wantsThreads &&
+                        (lastThreadSampleElapsedMs == 0L || (nowElapsedMs - lastThreadSampleElapsedMs) >= 900L)
 
                     val activeShell = shell
+                    var threadsSampledFresh = false
                     val sample = if (activeShell != null) {
                         val lines = withContext(Dispatchers.IO) {
-                            activeShell.readSample(needFocusFallback)
+                            activeShell.readSample(
+                                needForegroundFallback = needFocusFallback,
+                                targetPkg = preFgPkg,
+                                collectThreads = collectThreads
+                            )
                         }
                         if (lines.isEmpty()) {
                             closeSamplingShellAsync()
                             shell = null
                             prevCpuStat = null
+                            prevThreadStat = null
+                            lastThreadSampleElapsedMs = 0L
+                            lastTopThreads = emptyList()
                             readFallbackBatterySample(nowMs)
                         } else {
                             val parsed = parseRootSample(
                                 lines = lines,
                                 caps = caps,
                                 hasUsage = hasUsage,
+                                preResolvedPkg = preFgPkg,
                                 dtSec = dtSec.coerceAtLeast(0.5),
                                 nowMs = nowMs,
-                                prevCpuStat = prevCpuStat
+                                nowElapsedMs = nowElapsedMs,
+                                prevCpuStat = prevCpuStat,
+                                collectThreads = collectThreads,
+                                prevThreadStat = prevThreadStat,
+                                cachedThreadElapsedMs = lastThreadSampleElapsedMs,
+                                cachedTopThreads = lastTopThreads
                             )
                             prevCpuStat = parsed.cpuStat
+                            prevThreadStat = parsed.threadStat
+                            lastThreadSampleElapsedMs = parsed.threadSampleElapsedMs
+                            lastTopThreads = parsed.sample.topThreads
+                            threadsSampledFresh = parsed.threadsSampledFresh
                             parsed.sample
                         }
                     } else {
@@ -829,7 +869,7 @@ class MonitorService : Service() {
                         accumulateDailyAndAppPower(sample, dtSec, countScreenOn = isScreenOn)
                     }
 
-                    val recState = recordTick(sample, nowMs)
+                    val recState = recordTick(sample, nowMs, includeThreads = threadsSampledFresh)
                     hudView.updateSample(sample, recState)
 
                     if (clients.isNotEmpty()) {
@@ -872,16 +912,25 @@ class MonitorService : Service() {
 
     private data class ParsedRootTick(
         val sample: TelemetrySample,
-        val cpuStat: HardwareProbe.CpuStatSnapshot?
+        val cpuStat: HardwareProbe.CpuStatSnapshot?,
+        val threadStat: HardwareProbe.ThreadStatSnapshot?,
+        val threadSampleElapsedMs: Long,
+        val threadsSampledFresh: Boolean
     )
 
     private fun parseRootSample(
         lines: List<String>,
         caps: HardwareCapabilities,
         hasUsage: Boolean,
+        preResolvedPkg: String,
         dtSec: Double,
         nowMs: Long,
-        prevCpuStat: HardwareProbe.CpuStatSnapshot?
+        nowElapsedMs: Long,
+        prevCpuStat: HardwareProbe.CpuStatSnapshot?,
+        collectThreads: Boolean,
+        prevThreadStat: HardwareProbe.ThreadStatSnapshot?,
+        cachedThreadElapsedMs: Long,
+        cachedTopThreads: List<HotThreadSample>
     ): ParsedRootTick {
         var rawCur = 0L
         var rawVol = 0L
@@ -968,13 +1017,54 @@ class MonitorService : Service() {
         }
 
         val fgPkg = if (hasUsage) {
-            tracker.resolveForegroundFromUsageStats() ?: tracker.currentPackage()
+            preResolvedPkg
         } else {
             val focused = HardwareProbe.parseWindowFocus(lines)
             if (focused.isNotEmpty()) tracker.updateFallbackPackage(focused)
             tracker.currentPackage()
         }
         val fgLabel = if (fgPkg.isNotEmpty()) tracker.resolveAppLabel(fgPkg) else "桌面 / 系统"
+
+        val frameTimeMs = when {
+            kfas != null && kfas.active && kfas.frameUs > 0 ->
+                (kfas.frameUs / 1000.0).coerceIn(1.0, 1000.0)
+            fps > 0.0 -> (1000.0 / fps).coerceIn(1.0, 1000.0)
+            else -> 0.0
+        }
+
+        val procMem = HardwareProbe.parseProcMemLine(lines, caps.pageSizeKb)
+        var nextThreadStat = prevThreadStat
+        var nextThreadElapsedMs = cachedThreadElapsedMs
+        var nextTopThreads = cachedTopThreads
+        var threadsSampledFresh = false
+
+        if (collectThreads && procMem.pid > 0) {
+            val currThreadStat = HardwareProbe.parseThreadStatLines(lines, procMem.pid, nowElapsedMs)
+            if (currThreadStat != null) {
+                val fresh = HardwareProbe.computeTopHotThreads(
+                    prev = prevThreadStat,
+                    curr = currThreadStat,
+                    clkTck = caps.clkTck,
+                    limit = 5
+                )
+                nextThreadStat = currThreadStat
+                nextThreadElapsedMs = nowElapsedMs
+                nextTopThreads = fresh
+                threadsSampledFresh = fresh.isNotEmpty()
+            } else if (prevThreadStat != null && prevThreadStat.pid != procMem.pid) {
+                nextThreadStat = null
+                nextThreadElapsedMs = 0L
+                nextTopThreads = emptyList()
+            }
+        } else if (procMem.pid <= 0 || (prevThreadStat != null && prevThreadStat.pid != procMem.pid)) {
+            if (prevThreadStat != null && prevThreadStat.pid != procMem.pid) {
+                nextThreadStat = null
+                nextThreadElapsedMs = 0L
+            }
+            nextTopThreads = emptyList()
+        } else if (cachedThreadElapsedMs <= 0L || (nowElapsedMs - cachedThreadElapsedMs) >= 3500L) {
+            nextTopThreads = emptyList()
+        }
 
         val sample = TelemetrySample(
             timestampMs = nowMs,
@@ -988,6 +1078,7 @@ class MonitorService : Service() {
             gpuTempC = gpuTempC,
             skinTempC = skinTempC,
             fps = fps,
+            frameTimeMs = frameTimeMs,
             jankFrames = jank,
             foregroundPkg = fgPkg,
             foregroundLabel = fgLabel,
@@ -999,6 +1090,12 @@ class MonitorService : Service() {
             cpuClusterLoadPct = clusterLoadPcts,
             gpuFreqMhz = gpuFreqMhz,
             gpuLoadPct = gpuLoadPct,
+            procPid = procMem.pid,
+            procRssMb = procMem.procRssMb,
+            procThreads = procMem.procThreads,
+            sysMemTotalMb = procMem.sysMemTotalMb,
+            sysMemAvailMb = procMem.sysMemAvailMb,
+            topThreads = nextTopThreads,
             schedActive = kfas?.active ?: false,
             schedMode = kfas?.mode.orEmpty(),
             schedTargetFps = kfas?.targetFps ?: 0,
@@ -1013,7 +1110,13 @@ class MonitorService : Service() {
             schedRescuesTotal = kfas?.rescuesTotal ?: 0,
             schedPreRescuesTotal = kfas?.preRescuesTotal ?: 0
         )
-        return ParsedRootTick(sample = sample, cpuStat = currCpuStat)
+        return ParsedRootTick(
+            sample = sample,
+            cpuStat = currCpuStat,
+            threadStat = nextThreadStat,
+            threadSampleElapsedMs = nextThreadElapsedMs,
+            threadsSampledFresh = threadsSampledFresh
+        )
     }
 
     private fun accumulateDailyAndAppPower(
@@ -1164,7 +1267,16 @@ class MonitorService : Service() {
             prevRecKfasPreRescue = if (seedSample.schedActive) seedSample.schedPreRescuesTotal else -1
             recSamples.clear()
             if (seedSample.timestampMs > 0L) {
-                recSamples.add(buildBenchmarkSample(0f, seedSample, 0, 0, 0))
+                recSamples.add(
+                    buildBenchmarkSample(
+                        elapsedSec = 0f,
+                        sample = seedSample,
+                        droppedDelta = 0,
+                        rescuesDelta = 0,
+                        preRescuesDelta = 0,
+                        includeThreads = seedSample.topThreads.isNotEmpty()
+                    )
+                )
             }
             ActiveRecordingState(
                 isRecording = true,
@@ -1203,7 +1315,8 @@ class MonitorService : Service() {
         sample: TelemetrySample,
         droppedDelta: Int,
         rescuesDelta: Int,
-        preRescuesDelta: Int
+        preRescuesDelta: Int,
+        includeThreads: Boolean
     ): BenchmarkSample {
         val includeSched = sample.schedActive || sample.schedFrameUs > 0
         return BenchmarkSample(
@@ -1216,6 +1329,7 @@ class MonitorService : Service() {
             socTempC = sample.socTempC,
             foregroundPkg = sample.foregroundPkg,
             jankFrames = sample.jankFrames,
+            frameTimeMs = sample.frameTimeMs,
             gpuTempC = sample.gpuTempC,
             skinTempC = sample.skinTempC,
             cpuLoadPct = sample.cpuLoadPct,
@@ -1224,6 +1338,10 @@ class MonitorService : Service() {
             cpuClusterLoadPct = sample.cpuClusterLoadPct,
             gpuFreqMhz = sample.gpuFreqMhz,
             gpuLoadPct = sample.gpuLoadPct,
+            procRssMb = sample.procRssMb,
+            procThreads = sample.procThreads,
+            sysMemAvailMb = sample.sysMemAvailMb,
+            topThreads = if (includeThreads) sample.topThreads.take(3) else emptyList(),
             schedPerf = if (includeSched) sample.schedPerf else 0,
             schedBottleneck = if (includeSched) sample.schedBottleneck else "",
             schedCritBusyPct = if (includeSched) sample.schedCritBusyPct else 0,
@@ -1237,7 +1355,11 @@ class MonitorService : Service() {
         )
     }
 
-    private fun recordTick(sample: TelemetrySample, nowMs: Long): ActiveRecordingState {
+    private fun recordTick(
+        sample: TelemetrySample,
+        nowMs: Long,
+        includeThreads: Boolean = false
+    ): ActiveRecordingState {
         val state = synchronized(recordingLock) {
             if (!recActive) return@synchronized ActiveRecordingState()
             if (recTargetPkg == "system" && sample.foregroundPkg.isNotBlank() && sample.foregroundPkg != packageName) {
@@ -1265,7 +1387,16 @@ class MonitorService : Service() {
                 prevRecKfasPreRescue = sample.schedPreRescuesTotal
             }
             val elapsed = ((nowMs - recStartMs) / 1000.0).toFloat()
-            recSamples.add(buildBenchmarkSample(elapsed, sample, droppedDelta, rescuesDelta, preRescuesDelta))
+            recSamples.add(
+                buildBenchmarkSample(
+                    elapsedSec = elapsed,
+                    sample = sample,
+                    droppedDelta = droppedDelta,
+                    rescuesDelta = rescuesDelta,
+                    preRescuesDelta = preRescuesDelta,
+                    includeThreads = includeThreads
+                )
+            )
             val validFps = recSamples.map { it.fps }.filter { it > 0.0 }
             val avgFps = if (validFps.isNotEmpty()) validFps.average() else 0.0
             val avgW = recSamples.map { it.powerW }.average()
@@ -1444,6 +1575,186 @@ class MonitorService : Service() {
                 ?.key
                 ?: recTargetPkg
             val topLabel = if (topPkg == "system") "综合测试" else tracker.resolveAppLabel(topPkg)
+            val targetSamples = samplesCopy.filter { it.foregroundPkg == topPkg }.ifEmpty { samplesCopy }
+
+            val frameTimes = samplesCopy.map { s ->
+                when {
+                    s.frameTimeMs > 0.0 -> s.frameTimeMs
+                    s.fps > 0.0 -> (1000.0 / s.fps).coerceIn(1.0, 1000.0)
+                    else -> 0.0
+                }
+            }
+            val ftSorted = frameTimes.filter { it > 0.0 }.sorted()
+            val avgFt = if (ftSorted.isNotEmpty()) ftSorted.average() else 0.0
+            val p50Ft = computePercentile(ftSorted, 0.50)
+            val p90Ft = computePercentile(ftSorted, 0.90)
+            val p95Ft = computePercentile(ftSorted, 0.95)
+            val p99Ft = computePercentile(ftSorted, 0.99)
+            val maxFt = ftSorted.lastOrNull() ?: 0.0
+            val ftStdDev = computeStdDev(ftSorted, avgFt)
+
+            val ftBuckets = if (ftSorted.isNotEmpty()) {
+                val b0 = ftSorted.count { it <= 8.5 }
+                val b1 = ftSorted.count { it > 8.5 && it <= 12.0 }
+                val b2 = ftSorted.count { it > 12.0 && it <= 17.5 }
+                val b3 = ftSorted.count { it > 17.5 && it <= 25.0 }
+                val b4 = ftSorted.count { it > 25.0 && it <= 34.0 }
+                val b5 = ftSorted.count { it > 34.0 }
+                val totalFt = ftSorted.size.toDouble()
+                listOf(
+                    FrameTimeBucket("≤8.5ms", b0, b0 * 100.0 / totalFt),
+                    FrameTimeBucket("8.5~12ms", b1, b1 * 100.0 / totalFt),
+                    FrameTimeBucket("12~17.5ms", b2, b2 * 100.0 / totalFt),
+                    FrameTimeBucket("17.5~25ms", b3, b3 * 100.0 / totalFt),
+                    FrameTimeBucket("25~34ms", b4, b4 * 100.0 / totalFt),
+                    FrameTimeBucket(">34ms", b5, b5 * 100.0 / totalFt)
+                )
+            } else {
+                emptyList()
+            }
+
+            var stutterCount = 0
+            var severeStutterCount = 0
+            val rawHitchIndices = ArrayList<Int>()
+            samplesCopy.forEachIndexed { idx, s ->
+                val ft = frameTimes[idx]
+                if (ft > 0.0) {
+                    val isDrop = (avgFps > 0.0 && s.fps > 0.0 && s.fps < dropThreshold) ||
+                        (p50Ft > 0.0 && ft > maxOf(p50Ft * 1.40, 20.0)) ||
+                        s.jankFrames > 0 ||
+                        s.schedDroppedDelta > 0
+                    val isSevere = (avgFps > 0.0 && s.fps > 0.0 && s.fps < severeThreshold) ||
+                        (p50Ft > 0.0 && ft > maxOf(p50Ft * 1.75, 33.4))
+                    if (isDrop) {
+                        stutterCount++
+                        rawHitchIndices.add(idx)
+                    }
+                    if (isSevere) {
+                        severeStutterCount++
+                    }
+                }
+            }
+
+            val mergedHitchReps = ArrayList<Int>()
+            if (rawHitchIndices.isNotEmpty()) {
+                var groupBestIdx = rawHitchIndices[0]
+                var lastIdx = rawHitchIndices[0]
+                for (k in 1 until rawHitchIndices.size) {
+                    val curIdx = rawHitchIndices[k]
+                    if (curIdx - lastIdx <= 2) {
+                        val curFt = frameTimes[curIdx]
+                        val bestFt = frameTimes[groupBestIdx]
+                        if (curFt > bestFt || (curFt == bestFt && samplesCopy[curIdx].fps < samplesCopy[groupBestIdx].fps)) {
+                            groupBestIdx = curIdx
+                        }
+                    } else {
+                        mergedHitchReps.add(groupBestIdx)
+                        groupBestIdx = curIdx
+                    }
+                    lastIdx = curIdx
+                }
+                mergedHitchReps.add(groupBestIdx)
+            }
+
+            val hitchEvents = mergedHitchReps
+                .sortedByDescending { frameTimes[it] }
+                .take(8)
+                .sorted()
+                .map { idx ->
+                    val s = samplesCopy[idx]
+                    val throttled = clusterSummaries.indices.any { ci ->
+                        val hwMax = clusterSummaries[ci].hardwareMaxMhz
+                        val cap = s.cpuCapMhz.getOrElse(ci) { 0 }
+                        hwMax > 0 && cap in 1 until (hwMax * 0.98).toInt()
+                    }
+                    val threadHit = s.topThreads.firstOrNull()
+                        ?: samplesCopy.getOrNull(idx - 1)?.topThreads?.firstOrNull()
+                        ?: samplesCopy.getOrNull(idx + 1)?.topThreads?.firstOrNull()
+                    val topThreadStr = if (threadHit != null) {
+                        "${threadHit.name} ${threadHit.cpuPct.roundToInt()}%@C${threadHit.cpuCore}"
+                    } else {
+                        ""
+                    }
+                    FrameHitchEvent(
+                        elapsedSec = s.elapsedSec,
+                        fps = s.fps,
+                        frameTimeMs = frameTimes[idx],
+                        powerW = s.powerW,
+                        socTempC = s.socTempC,
+                        cpuThrottled = throttled,
+                        gpuFreqMhz = s.gpuFreqMhz,
+                        procRssMb = s.procRssMb,
+                        topThread = topThreadStr
+                    )
+                }
+
+            val rssList = targetSamples.map { it.procRssMb }.filter { it > 0.0 }
+            val avgRssMb = if (rssList.isNotEmpty()) rssList.average() else 0.0
+            val peakRssMb = rssList.maxOrNull() ?: 0.0
+            val minRssMb = rssList.minOrNull() ?: 0.0
+            val rssDeltaMb = if (rssList.size >= 2) rssList.last() - rssList.first() else 0.0
+            val procThreadCounts = targetSamples.map { it.procThreads }.filter { it > 0 }
+            val avgProcThreads = if (procThreadCounts.isNotEmpty()) procThreadCounts.average() else 0.0
+            val sysAvailList = samplesCopy.map { it.sysMemAvailMb }.filter { it > 0.0 }
+            val minSysAvailMb = sysAvailList.minOrNull() ?: 0.0
+
+            val threadTicks = targetSamples.filter { it.topThreads.isNotEmpty() }
+            val totalThreadTicks = threadTicks.size
+            val hotThreads = if (totalThreadTicks > 0) {
+                class ThreadAgg {
+                    var sumPct = 0.0
+                    var peakPct = 0.0
+                    var count = 0
+                    var highLoadCount = 0
+                    val coreCounts = LinkedHashMap<Int, Int>()
+                    val clusterCounts = LinkedHashMap<String, Int>()
+                }
+
+                val aggMap = LinkedHashMap<String, ThreadAgg>()
+                for (tick in threadTicks) {
+                    val perTickUnique = LinkedHashMap<String, HotThreadSample>()
+                    for (t in tick.topThreads) {
+                        val existing = perTickUnique[t.name]
+                        if (existing == null || t.cpuPct > existing.cpuPct) {
+                            perTickUnique[t.name] = t
+                        }
+                    }
+                    for ((name, t) in perTickUnique) {
+                        val agg = aggMap.getOrPut(name) { ThreadAgg() }
+                        agg.sumPct += t.cpuPct
+                        if (t.cpuPct > agg.peakPct) agg.peakPct = t.cpuPct
+                        agg.count += 1
+                        if (t.cpuPct >= 80.0) agg.highLoadCount += 1
+                        agg.coreCounts[t.cpuCore] = (agg.coreCounts[t.cpuCore] ?: 0) + 1
+                        val cl = HardwareProbe.resolveCoreClusterLabel(t.cpuCore, capsMeta)
+                        agg.clusterCounts[cl] = (agg.clusterCounts[cl] ?: 0) + 1
+                    }
+                }
+
+                aggMap.entries.map { (name, agg) ->
+                    val primaryCore = agg.coreCounts.maxByOrNull { it.value }?.key ?: 0
+                    val clusterDist = agg.clusterCounts.entries
+                        .sortedByDescending { it.value }
+                        .take(3)
+                        .joinToString(" · ") { (cl, cnt) ->
+                            val pct = cnt * 100.0 / agg.count.coerceAtLeast(1)
+                            String.format(Locale.US, "%s %.0f%%", cl, pct)
+                        }
+                    ThreadBenchmarkSummary(
+                        name = name,
+                        sampleCount = agg.count,
+                        avgCpuPct = agg.sumPct / totalThreadTicks,
+                        peakCpuPct = agg.peakPct,
+                        primaryCore = primaryCore,
+                        clusterDist = clusterDist,
+                        highLoadRatioPct = agg.highLoadCount * 100.0 / totalThreadTicks
+                    )
+                }
+                    .sortedByDescending { it.avgCpuPct }
+                    .take(8)
+            } else {
+                emptyList()
+            }
 
             BenchmarkSession(
                 id = UUID.randomUUID().toString().take(12),
@@ -1467,6 +1778,17 @@ class MonitorService : Service() {
                 fpsStdDev = fpsStdDev,
                 severeDropRatioPct = severeDropRatio,
                 totalJankFrames = totalJank,
+                avgFrameTimeMs = avgFt,
+                p50FrameTimeMs = p50Ft,
+                p90FrameTimeMs = p90Ft,
+                p95FrameTimeMs = p95Ft,
+                p99FrameTimeMs = p99Ft,
+                maxFrameTimeMs = maxFt,
+                frameTimeStdDevMs = ftStdDev,
+                frameTimeBuckets = ftBuckets,
+                stutterCount = stutterCount,
+                severeStutterCount = severeStutterCount,
+                hitchEvents = hitchEvents,
                 powerStdDevW = powerStdDevW,
                 totalEnergyMwh = totalEnergyMwh,
                 avgBatteryTempC = avgBat,
@@ -1480,6 +1802,13 @@ class MonitorService : Service() {
                 peakGpuFreqMhz = peakGpuFreq,
                 avgGpuLoadPct = avgGpuLoad,
                 peakGpuLoadPct = peakGpuLoad,
+                avgProcRssMb = avgRssMb,
+                peakProcRssMb = peakRssMb,
+                minProcRssMb = minRssMb,
+                rssDeltaMb = rssDeltaMb,
+                avgProcThreads = avgProcThreads,
+                minSysMemAvailMb = minSysAvailMb,
+                hotThreads = hotThreads,
                 hasSchedulerTelemetry = hasSched,
                 schedulerMode = schedMode,
                 avgSchedPerf = avgPerf,
@@ -1509,6 +1838,12 @@ class MonitorService : Service() {
         }
         refreshModeNotification(force = true)
         broadcastSnapshotToClients()
+    }
+
+    private fun computePercentile(sorted: List<Double>, p: Double): Double {
+        if (sorted.isEmpty()) return 0.0
+        val idx = (ceil(sorted.size * p).toInt() - 1).coerceIn(0, sorted.size - 1)
+        return sorted[idx]
     }
 
     private fun computeStdDev(values: List<Double>, mean: Double): Double {

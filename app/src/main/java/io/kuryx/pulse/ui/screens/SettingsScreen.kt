@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.kuryx.pulse.core.CurrentUnitMode
+import io.kuryx.pulse.core.HudViewMode
 import io.kuryx.pulse.ui.PulseViewModel
 import java.util.Locale
 
@@ -531,26 +532,44 @@ fun SettingsScreen(
                 ) {
                     Text("悬浮窗样式与防误触", style = MaterialTheme.typography.titleMediumEmphasized)
 
+                    Text(
+                        text = "悬浮窗视图模式",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    val hudModes = HudViewMode.entries
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("紧凑单行胶囊", style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                "关闭后在第二行补充电流、电压、SoC 温度与前台应用",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = overlayCfg.compactMode,
-                            onCheckedChange = { compact ->
-                                viewModel.updateOverlayConfig { it.copy(compactMode = compact) }
+                        hudModes.forEachIndexed { idx, mode ->
+                            val shapes = when (idx) {
+                                0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                                hudModes.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                                else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
                             }
-                        )
+                            ToggleButton(
+                                checked = overlayCfg.viewMode == mode,
+                                onCheckedChange = {
+                                    viewModel.updateOverlayConfig {
+                                        it.copy(
+                                            viewMode = mode,
+                                            compactMode = mode == HudViewMode.COMPACT
+                                        )
+                                    }
+                                },
+                                shapes = shapes,
+                                colors = toggleColors,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(mode.label, maxLines = 1)
+                            }
+                        }
                     }
+                    Text(
+                        text = "精简胶囊仅单行；硬件扩展附带 CPU/GPU/SoC/RSS；详细面板另附全路温度、内存与实时热点线程",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),

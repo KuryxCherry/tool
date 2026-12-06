@@ -9,6 +9,7 @@ import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Android
@@ -73,6 +75,7 @@ import io.kuryx.pulse.ui.PulseViewModel
 import io.kuryx.pulse.ui.components.AppIconCache
 import io.kuryx.pulse.ui.components.ChartSeries
 import io.kuryx.pulse.ui.components.DualMetricSparkline
+import io.kuryx.pulse.ui.components.FrameTimeDistributionBar
 import io.kuryx.pulse.ui.components.MultiSeriesChart
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -689,10 +692,12 @@ private fun BenchmarkSessionCard(
     val metricViews = remember(session.hasSchedulerTelemetry) {
         buildList {
             add(0 to "帧功")
-            add(1 to "CPU")
-            add(2 to "GPU")
-            add(3 to "温度")
-            if (session.hasSchedulerTelemetry) add(4 to "调度")
+            add(1 to "线程")
+            add(2 to "CPU")
+            add(3 to "内存")
+            add(4 to "GPU")
+            add(5 to "温度")
+            if (session.hasSchedulerTelemetry) add(6 to "调度")
         }
     }
 
@@ -771,26 +776,58 @@ private fun BenchmarkSessionCard(
             } else {
                 ""
             }
+            val p95Desc = if (session.p95FrameTimeMs > 0.0) {
+                String.format(Locale.US, " · P95 %.1fms", session.p95FrameTimeMs)
+            } else {
+                ""
+            }
+            val rssDesc = if (session.peakProcRssMb > 0.0) {
+                String.format(Locale.US, " · RSS %.0fM", session.peakProcRssMb)
+            } else {
+                ""
+            }
             Text(
                 text = String.format(
                     Locale.US,
-                    "5%%Low %.1f · σ %.2f · 掉帧 %.1f%% · 峰值 %.2f W · SoC %.1f°C%s%s",
+                    "5%%Low %.1f · σ %.2f · 掉帧 %.1f%% · 峰值 %.2f W · SoC %.1f°C%s%s%s%s",
                     session.low5PctFps,
                     session.fpsStdDev,
                     session.dropRatioPct,
                     session.peakPowerW,
                     session.peakSocTempC,
                     gpuTempDesc,
-                    gpuDesc
+                    gpuDesc,
+                    p95Desc,
+                    rssDesc
                 ),
                 style = MaterialTheme.typography.labelSmall.merge(TextStyle(fontFeatureSettings = "tnum")),
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            val hottest = session.hotThreads.firstOrNull()
+            if (hottest != null) {
+                Text(
+                    text = String.format(
+                        Locale.US,
+                        "最热线程: %s 均 %.0f%% / 峰 %.0f%% · 主核 C%d (%s)",
+                        hottest.name,
+                        hottest.avgCpuPct,
+                        hottest.peakCpuPct,
+                        hottest.primaryCore,
+                        hottest.clusterDist
+                    ),
+                    style = MaterialTheme.typography.labelSmall.merge(TextStyle(fontFeatureSettings = "tnum")),
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
 
             AnimatedVisibility(visible = expanded) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)
                     ) {
                         metricViews.forEachIndexed { idx, (tabId, label) ->
@@ -803,8 +840,7 @@ private fun BenchmarkSessionCard(
                                 checked = metricTab == tabId,
                                 onCheckedChange = { metricTab = tabId },
                                 shapes = shapes,
-                                colors = toggleColors,
-                                modifier = Modifier.weight(1f)
+                                colors = toggleColors
                             ) {
                                 Text(label, maxLines = 1)
                             }
@@ -877,8 +913,153 @@ private fun BenchmarkSessionCard(
                                             Modifier.weight(1f)
                                         )
                                     }
+                                    if (session.avgFrameTimeMs > 0.0) {
+                                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                                        Text(
+                                            text = String.format(
+                                                Locale.US,
+                                                "帧时间分布 · 均 %.1fms · 峰 %.1fms · σ %.2f · 毛刺 %d (严重 %d)",
+                                                session.avgFrameTimeMs,
+                                                session.maxFrameTimeMs,
+                                                session.frameTimeStdDevMs,
+                                                session.stutterCount,
+                                                session.severeStutterCount
+                                            ),
+                                            style = MaterialTheme.typography.labelMedium.merge(
+                                                TextStyle(fontFeatureSettings = "tnum")
+                                            ),
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            SessionStatPill("P50", String.format(Locale.US, "%.1fms", session.p50FrameTimeMs), Modifier.weight(1f))
+                                            SessionStatPill("P90", String.format(Locale.US, "%.1fms", session.p90FrameTimeMs), Modifier.weight(1f))
+                                            SessionStatPill("P95", String.format(Locale.US, "%.1fms", session.p95FrameTimeMs), Modifier.weight(1f))
+                                            SessionStatPill("P99", String.format(Locale.US, "%.1fms", session.p99FrameTimeMs), Modifier.weight(1f))
+                                        }
+                                        if (session.frameTimeBuckets.isNotEmpty()) {
+                                            FrameTimeDistributionBar(buckets = session.frameTimeBuckets)
+                                        }
+                                    }
+                                    if (session.hitchEvents.isNotEmpty()) {
+                                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                                        Text(
+                                            text = "掉帧毛刺时间对齐 (Top ${session.hitchEvents.size})",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        session.hitchEvents.forEach { h ->
+                                            val throttleTag = if (h.cpuThrottled) " · CPU限频" else ""
+                                            val gpuTag = if (h.gpuFreqMhz > 0) " · GPU ${h.gpuFreqMhz}M" else ""
+                                            val rssTag = if (h.procRssMb > 0.0) String.format(Locale.US, " · RSS %.0fM", h.procRssMb) else ""
+                                            val thTag = if (h.topThread.isNotEmpty()) " · ${h.topThread}" else ""
+                                            Text(
+                                                text = String.format(
+                                                    Locale.US,
+                                                    "%.0fs · %.1f FPS (%.1fms) · %.1fW · SoC %.0f°C%s%s%s%s",
+                                                    h.elapsedSec,
+                                                    h.fps,
+                                                    h.frameTimeMs,
+                                                    h.powerW,
+                                                    h.socTempC,
+                                                    throttleTag,
+                                                    gpuTag,
+                                                    rssTag,
+                                                    thTag
+                                                ),
+                                                style = MaterialTheme.typography.labelSmall.merge(
+                                                    TextStyle(fontFeatureSettings = "tnum")
+                                                ),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
                                 }
                                 1 -> {
+                                    if (session.hotThreads.isNotEmpty()) {
+                                        Text(
+                                            text = if (session.avgProcThreads > 0.0) {
+                                                String.format(Locale.US, "Top 热点线程与核驻留 · 平均 %.0f 线程", session.avgProcThreads)
+                                            } else {
+                                                "Top 热点线程与核心驻留"
+                                            },
+                                            style = MaterialTheme.typography.labelMedium.merge(
+                                                TextStyle(fontFeatureSettings = "tnum")
+                                            ),
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        session.hotThreads.forEach { t ->
+                                            Surface(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                shape = MaterialTheme.shapes.medium,
+                                                color = MaterialTheme.colorScheme.surfaceContainerLow
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Text(
+                                                            text = t.name,
+                                                            style = MaterialTheme.typography.labelLarge,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f)
+                                                        )
+                                                        Spacer(modifier = Modifier.width(6.dp))
+                                                        Text(
+                                                            text = String.format(
+                                                                Locale.US,
+                                                                "均 %.1f%% · 峰 %.1f%% · C%d",
+                                                                t.avgCpuPct,
+                                                                t.peakCpuPct,
+                                                                t.primaryCore
+                                                            ),
+                                                            style = MaterialTheme.typography.labelSmall.merge(
+                                                                TextStyle(fontFeatureSettings = "tnum")
+                                                            ),
+                                                            color = MaterialTheme.colorScheme.primary
+                                                        )
+                                                    }
+                                                    LinearProgressIndicator(
+                                                        progress = { (t.avgCpuPct / 100.0).toFloat().coerceIn(0.03f, 1f) },
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    )
+                                                    Text(
+                                                        text = String.format(
+                                                            Locale.US,
+                                                            "集群分布 %s · ≥80%%高载 %.0f%% · 命中 %d 次",
+                                                            t.clusterDist.ifBlank { "C${t.primaryCore}" },
+                                                            t.highLoadRatioPct,
+                                                            t.sampleCount
+                                                        ),
+                                                        style = MaterialTheme.typography.labelSmall.merge(
+                                                            TextStyle(fontFeatureSettings = "tnum")
+                                                        ),
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        Text(
+                                            text = "本次录制未采集到前台热点线程数据",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                2 -> {
                                     val clusterCount = maxOf(
                                         session.clusterSummaries.size,
                                         session.samples.maxOfOrNull { it.cpuFreqMhz.size } ?: 0
@@ -942,7 +1123,90 @@ private fun BenchmarkSessionCard(
                                         )
                                     }
                                 }
-                                2 -> {
+                                3 -> {
+                                    if (session.samples.any { it.procRssMb > 0.0 || it.sysMemAvailMb > 0.0 }) {
+                                        val memSeries = buildList {
+                                            if (session.samples.any { it.procRssMb > 0.0 }) {
+                                                add(
+                                                    ChartSeries(
+                                                        label = "进程RSS",
+                                                        points = session.samples.map { it.procRssMb },
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        unit = "M"
+                                                    )
+                                                )
+                                            }
+                                            if (session.samples.any { it.sysMemAvailMb > 0.0 }) {
+                                                add(
+                                                    ChartSeries(
+                                                        label = "系统可用",
+                                                        points = session.samples.map { it.sysMemAvailMb },
+                                                        color = MaterialTheme.colorScheme.tertiary,
+                                                        unit = "M"
+                                                    )
+                                                )
+                                            }
+                                        }
+                                        MultiSeriesChart(
+                                            series = memSeries,
+                                            heightDp = 128,
+                                            sharedScale = false,
+                                            minScaleFloor = 128.0,
+                                            showZeroBaseline = false
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            SessionStatPill(
+                                                "平均 RSS",
+                                                String.format(Locale.US, "%.0f M", session.avgProcRssMb),
+                                                Modifier.weight(1f)
+                                            )
+                                            SessionStatPill(
+                                                "峰值 RSS",
+                                                String.format(Locale.US, "%.0f M", session.peakProcRssMb),
+                                                Modifier.weight(1f)
+                                            )
+                                            SessionStatPill(
+                                                "RSS 变化",
+                                                String.format(Locale.US, "%+.0f M", session.rssDeltaMb),
+                                                Modifier.weight(1f)
+                                            )
+                                            SessionStatPill(
+                                                "最低可用",
+                                                if (session.minSysMemAvailMb > 0.0) {
+                                                    String.format(Locale.US, "%.1f G", session.minSysMemAvailMb / 1024.0)
+                                                } else {
+                                                    "--"
+                                                },
+                                                Modifier.weight(1f)
+                                            )
+                                        }
+                                        if (session.avgProcThreads > 0.0) {
+                                            Text(
+                                                text = String.format(
+                                                    Locale.US,
+                                                    "RSS 区间 %.0f ~ %.0f MB · 平均活跃线程数 %.0f",
+                                                    session.minProcRssMb,
+                                                    session.peakProcRssMb,
+                                                    session.avgProcThreads
+                                                ),
+                                                style = MaterialTheme.typography.labelSmall.merge(
+                                                    TextStyle(fontFeatureSettings = "tnum")
+                                                ),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    } else {
+                                        Text(
+                                            text = "本次录制未采集到进程内存 RSS 与系统可用内存数据",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                4 -> {
                                     if (session.samples.any { it.gpuFreqMhz > 0 || it.gpuLoadPct > 0.0 }) {
                                         MultiSeriesChart(
                                             series = listOf(
@@ -997,7 +1261,7 @@ private fun BenchmarkSessionCard(
                                         )
                                     }
                                 }
-                                3 -> {
+                                5 -> {
                                     val tempSeries = buildList {
                                         if (session.samples.any { it.batteryTempC > 0.0 }) {
                                             add(

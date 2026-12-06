@@ -48,12 +48,14 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.kuryx.pulse.core.HudViewMode
 import io.kuryx.pulse.ui.PulseViewModel
 import io.kuryx.pulse.ui.components.DualMetricSparkline
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @Composable
 fun MonitorScreen(
@@ -357,7 +359,11 @@ fun MonitorScreen(
                                 ) {
                                     Text(
                                         text = if (sample.fps > 0.0) {
-                                            String.format(Locale.US, "%.1f FPS", sample.fps)
+                                            if (sample.frameTimeMs > 0.0) {
+                                                String.format(Locale.US, "%.1f FPS · %.1f ms", sample.fps, sample.frameTimeMs)
+                                            } else {
+                                                String.format(Locale.US, "%.1f FPS", sample.fps)
+                                            }
                                         } else {
                                             "-- FPS"
                                         },
@@ -420,6 +426,42 @@ fun MonitorScreen(
                                         ),
                                         color = MaterialTheme.colorScheme.primary,
                                         maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (sample.procRssMb > 0.0 || sample.sysMemAvailMb > 0.0) {
+                                    val memDesc = buildList {
+                                        if (sample.procRssMb > 0.0) {
+                                            add(String.format(Locale.US, "RSS %.0f MB", sample.procRssMb))
+                                        }
+                                        if (sample.procThreads > 0) {
+                                            add("${sample.procThreads} 线程")
+                                        }
+                                        if (sample.sysMemAvailMb > 0.0) {
+                                            add(String.format(Locale.US, "系统可用 %.1f GB", sample.sysMemAvailMb / 1024.0))
+                                        }
+                                    }.joinToString(" · ")
+                                    Text(
+                                        text = memDesc,
+                                        style = MaterialTheme.typography.labelSmall.merge(
+                                            TextStyle(fontFeatureSettings = "tnum")
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (sample.topThreads.isNotEmpty()) {
+                                    val hotLine = sample.topThreads.take(3).joinToString(" · ") { t ->
+                                        "${t.name} ${t.cpuPct.roundToInt()}%@C${t.cpuCore}"
+                                    }
+                                    Text(
+                                        text = "热点线程: $hotLine",
+                                        style = MaterialTheme.typography.labelSmall.merge(
+                                            TextStyle(fontFeatureSettings = "tnum")
+                                        ),
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                        maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
@@ -561,19 +603,44 @@ fun MonitorScreen(
                         }
                     }
 
+                    Text(
+                        text = "悬浮窗视图模式",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    val hudModes = HudViewMode.entries
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)
                     ) {
-                        Text("悬浮窗紧凑单行模式", style = MaterialTheme.typography.bodyMedium)
-                        Switch(
-                            checked = monitorConfig.overlayConfig.compactMode,
-                            onCheckedChange = { compact ->
-                                viewModel.updateOverlayConfig { it.copy(compactMode = compact) }
+                        hudModes.forEachIndexed { idx, mode ->
+                            val shapes = when (idx) {
+                                0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                                hudModes.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                                else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
                             }
-                        )
+                            ToggleButton(
+                                checked = monitorConfig.overlayConfig.viewMode == mode,
+                                onCheckedChange = {
+                                    viewModel.updateOverlayConfig {
+                                        it.copy(
+                                            viewMode = mode,
+                                            compactMode = mode == HudViewMode.COMPACT
+                                        )
+                                    }
+                                },
+                                shapes = shapes,
+                                colors = toggleColors,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(mode.label, maxLines = 1)
+                            }
+                        }
                     }
+                    Text(
+                        text = "游戏中长按悬浮窗亦可循环切换视图模式",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),

@@ -4,6 +4,7 @@ import android.os.Bundle
 import io.kuryx.pulse.core.ActiveRecordingState
 import io.kuryx.pulse.core.DailyPowerSummary
 import io.kuryx.pulse.core.FpsSourceType
+import io.kuryx.pulse.core.HotThreadSample
 import io.kuryx.pulse.core.TelemetrySample
 
 object MonitorIpc {
@@ -45,6 +46,7 @@ object MonitorIpc {
             putDouble("smp_gt", s.sample.gpuTempC)
             putDouble("smp_skt", s.sample.skinTempC)
             putDouble("smp_fps", s.sample.fps)
+            putDouble("smp_ft", s.sample.frameTimeMs)
             putInt("smp_jank", s.sample.jankFrames)
             putString("smp_pkg", s.sample.foregroundPkg)
             putString("smp_lbl", s.sample.foregroundLabel)
@@ -56,6 +58,15 @@ object MonitorIpc {
             putDoubleArray("smp_ccl", s.sample.cpuClusterLoadPct.toDoubleArray())
             putInt("smp_gf", s.sample.gpuFreqMhz)
             putDouble("smp_gl", s.sample.gpuLoadPct)
+            putInt("smp_pid", s.sample.procPid)
+            putDouble("smp_rss", s.sample.procRssMb)
+            putInt("smp_thc", s.sample.procThreads)
+            putDouble("smp_smt", s.sample.sysMemTotalMb)
+            putDouble("smp_sma", s.sample.sysMemAvailMb)
+            putIntArray("smp_th_tid", s.sample.topThreads.map { it.tid }.toIntArray())
+            putStringArrayList("smp_th_name", ArrayList(s.sample.topThreads.map { it.name }))
+            putDoubleArray("smp_th_pct", s.sample.topThreads.map { it.cpuPct }.toDoubleArray())
+            putIntArray("smp_th_core", s.sample.topThreads.map { it.cpuCore }.toIntArray())
             putBoolean("smp_sa", s.sample.schedActive)
             putString("smp_sm", s.sample.schedMode)
             putInt("smp_sp", s.sample.schedPerf)
@@ -90,6 +101,23 @@ object MonitorIpc {
     }
 
     fun decodeSnapshot(b: Bundle): MonitorSnapshot {
+        val thTids = b.getIntArray("smp_th_tid") ?: IntArray(0)
+        val thNames = b.getStringArrayList("smp_th_name") ?: emptyList()
+        val thPcts = b.getDoubleArray("smp_th_pct") ?: DoubleArray(0)
+        val thCores = b.getIntArray("smp_th_core") ?: IntArray(0)
+        val thCount = minOf(thTids.size, thNames.size, thPcts.size, thCores.size)
+        val topThreads = ArrayList<HotThreadSample>(thCount)
+        for (i in 0 until thCount) {
+            topThreads.add(
+                HotThreadSample(
+                    tid = thTids[i],
+                    name = thNames[i],
+                    cpuPct = thPcts[i],
+                    cpuCore = thCores[i]
+                )
+            )
+        }
+
         return MonitorSnapshot(
             dailyEnabled = b.getBoolean("dailyEnabled", false),
             gameOverlayActive = b.getBoolean("gameOverlayActive", false),
@@ -108,6 +136,7 @@ object MonitorIpc {
                 gpuTempC = b.getDouble("smp_gt", 0.0),
                 skinTempC = b.getDouble("smp_skt", 0.0),
                 fps = b.getDouble("smp_fps", 0.0),
+                frameTimeMs = b.getDouble("smp_ft", 0.0),
                 jankFrames = b.getInt("smp_jank", 0),
                 foregroundPkg = b.getString("smp_pkg", ""),
                 foregroundLabel = b.getString("smp_lbl", ""),
@@ -119,6 +148,12 @@ object MonitorIpc {
                 cpuClusterLoadPct = b.getDoubleArray("smp_ccl")?.toList() ?: emptyList(),
                 gpuFreqMhz = b.getInt("smp_gf", 0),
                 gpuLoadPct = b.getDouble("smp_gl", 0.0),
+                procPid = b.getInt("smp_pid", 0),
+                procRssMb = b.getDouble("smp_rss", 0.0),
+                procThreads = b.getInt("smp_thc", 0),
+                sysMemTotalMb = b.getDouble("smp_smt", 0.0),
+                sysMemAvailMb = b.getDouble("smp_sma", 0.0),
+                topThreads = topThreads,
                 schedActive = b.getBoolean("smp_sa", false),
                 schedMode = b.getString("smp_sm", ""),
                 schedPerf = b.getInt("smp_sp", 0),

@@ -9,6 +9,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -17,6 +18,7 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import io.kuryx.pulse.core.ActiveRecordingState
+import io.kuryx.pulse.core.HudViewMode
 import io.kuryx.pulse.core.OverlayConfig
 import io.kuryx.pulse.core.TelemetrySample
 import java.util.Locale
@@ -39,6 +41,9 @@ class FloatingHudView(
     private var statusTagText: TextView? = null
     private var closeButton: TextView? = null
     private var secondaryText: TextView? = null
+    private var tertiaryText: TextView? = null
+    private var quaternaryText: TextView? = null
+    private var schedText: TextView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var currentConfig = OverlayConfig()
 
@@ -187,12 +192,42 @@ class FloatingHudView(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f * config.textScale)
             fontFeatureSettings = "tnum"
             includeFontPadding = false
-            visibility = if (config.compactMode) View.GONE else View.VISIBLE
+            setPadding(0, (2f * density).roundToInt(), 0, 0)
+        }
+
+        val tertTv = TextView(context).apply {
+            setTextColor(subTextColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f * config.textScale)
+            fontFeatureSettings = "tnum"
+            includeFontPadding = false
+            setPadding(0, (2f * density).roundToInt(), 0, 0)
+        }
+
+        val quatTv = TextView(context).apply {
+            setTextColor(subTextColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.0f * config.textScale)
+            fontFeatureSettings = "tnum"
+            includeFontPadding = false
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, (2f * density).roundToInt(), 0, 0)
+        }
+
+        val schedTv = TextView(context).apply {
+            setTextColor(strokeColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.0f * config.textScale)
+            fontFeatureSettings = "tnum"
+            includeFontPadding = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             setPadding(0, (2f * density).roundToInt(), 0, 0)
         }
 
         container.addView(topRow)
         container.addView(subTv)
+        container.addView(tertTv)
+        container.addView(quatTv)
+        container.addView(schedTv)
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -244,7 +279,11 @@ class FloatingHudView(
                     } else {
                         val heldMs = System.currentTimeMillis() - downTime
                         if (heldMs >= 450L) {
-                            val updated = currentConfig.copy(compactMode = !currentConfig.compactMode)
+                            val nextMode = currentConfig.viewMode.next()
+                            val updated = currentConfig.copy(
+                                viewMode = nextMode,
+                                compactMode = nextMode == HudViewMode.COMPACT
+                            )
                             currentConfig = updated
                             applyConfig(updated)
                             onConfigChanged(updated)
@@ -266,8 +305,12 @@ class FloatingHudView(
             statusTagText = tagTv
             closeButton = closeTv
             secondaryText = subTv
+            tertiaryText = tertTv
+            quaternaryText = quatTv
+            schedText = schedTv
             layoutParams = params
             isAttached = true
+            applyModeVisibility(config.viewMode)
         }
     }
 
@@ -282,12 +325,40 @@ class FloatingHudView(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f * config.textScale)
             visibility = if (config.locked) View.GONE else View.VISIBLE
         }
-        secondaryText?.apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f * config.textScale)
-            visibility = if (config.compactMode) View.GONE else View.VISIBLE
-        }
+        secondaryText?.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f * config.textScale)
+        tertiaryText?.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f * config.textScale)
+        quaternaryText?.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.0f * config.textScale)
+        schedText?.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.0f * config.textScale)
+        applyModeVisibility(config.viewMode)
         params.flags = buildFlags(config.locked)
         runCatching { windowManager.updateViewLayout(container, params) }
+        val s = lastSample
+        if (isAttached && s != null) {
+            updateSample(s, lastRecState)
+        }
+    }
+
+    private fun applyModeVisibility(mode: HudViewMode) {
+        when (mode) {
+            HudViewMode.COMPACT -> {
+                secondaryText?.visibility = View.GONE
+                tertiaryText?.visibility = View.GONE
+                quaternaryText?.visibility = View.GONE
+                schedText?.visibility = View.GONE
+            }
+            HudViewMode.STANDARD -> {
+                secondaryText?.visibility = View.VISIBLE
+                tertiaryText?.visibility = View.GONE
+                quaternaryText?.visibility = View.GONE
+                schedText?.visibility = View.GONE
+            }
+            HudViewMode.DETAILED -> {
+                secondaryText?.visibility = View.VISIBLE
+                tertiaryText?.visibility = View.VISIBLE
+                quaternaryText?.visibility = View.VISIBLE
+                schedText?.visibility = if (lastSample?.schedActive == true) View.VISIBLE else View.GONE
+            }
+        }
     }
 
     fun showSavedFeedback(avgFps: Double, avgPowerW: Double) {
@@ -324,54 +395,61 @@ class FloatingHudView(
         lastSample = sample
         lastRecState = rec
         if (!isAttached) return
-        if (!rec.isRecording && SystemClock.elapsedRealtime() < savedFeedbackUntilMs) {
-            return
-        }
+        val inSavedFeedback = !rec.isRecording && SystemClock.elapsedRealtime() < savedFeedbackUntilMs
 
         val mainTv = primaryText ?: return
         val tagTv = statusTagText
         val subTv = secondaryText ?: return
         val dotDrawable = dotView?.background as? GradientDrawable
 
-        val dotColor = when {
-            rec.isRecording -> Color.parseColor("#FF6B6B")
-            sample.isCharging -> Color.parseColor("#FBBF24")
-            else -> Color.parseColor("#4DD0A7")
-        }
-        dotDrawable?.setColor(dotColor)
+        val mode = currentConfig.viewMode
 
-        val fpsText = if (sample.fps > 0.0) {
-            String.format(Locale.US, "%.1f", sample.fps)
-        } else {
-            "--"
-        }
-        val wattText = String.format(Locale.US, "%.2f", sample.powerW)
-        val tempText = String.format(Locale.US, "%.1f", sample.batteryTempC)
+        if (!inSavedFeedback) {
+            val dotColor = when {
+                rec.isRecording -> Color.parseColor("#FF6B6B")
+                sample.isCharging -> Color.parseColor("#FBBF24")
+                else -> Color.parseColor("#4DD0A7")
+            }
+            dotDrawable?.setColor(dotColor)
 
-        if (rec.isRecording) {
-            val sec = if (rec.plannedDurationSec > 0) {
-                (rec.plannedDurationSec - rec.elapsedSec).coerceAtLeast(0)
+            val fpsText = if (sample.fps > 0.0) {
+                String.format(Locale.US, "%.1f", sample.fps)
             } else {
-                rec.elapsedSec
+                "--"
             }
-            val mm = sec / 60
-            val ss = sec % 60
-            mainTv.text = String.format(Locale.US, "%s FPS · %s W · REC %02d:%02d", fpsText, wattText, mm, ss)
-            tagTv?.apply {
-                visibility = View.VISIBLE
-                text = "停止"
-                (background as? GradientDrawable)?.setColor(Color.argb(120, 239, 68, 68))
+            val wattText = String.format(Locale.US, "%.2f", sample.powerW)
+            val tempText = String.format(Locale.US, "%.1f", sample.batteryTempC)
+            val ftPart = if (mode == HudViewMode.DETAILED && sample.frameTimeMs > 0.0) {
+                String.format(Locale.US, " (%.1fms)", sample.frameTimeMs)
+            } else {
+                ""
             }
-        } else {
-            mainTv.text = "$fpsText FPS · ${wattText} W · ${tempText}°C"
-            tagTv?.apply {
-                visibility = View.VISIBLE
-                text = "点按记录"
-                (background as? GradientDrawable)?.setColor(Color.argb(44, 255, 255, 255))
+
+            if (rec.isRecording) {
+                val sec = if (rec.plannedDurationSec > 0) {
+                    (rec.plannedDurationSec - rec.elapsedSec).coerceAtLeast(0)
+                } else {
+                    rec.elapsedSec
+                }
+                val mm = sec / 60
+                val ss = sec % 60
+                mainTv.text = String.format(Locale.US, "%s FPS%s · %s W · REC %02d:%02d", fpsText, ftPart, wattText, mm, ss)
+                tagTv?.apply {
+                    visibility = View.VISIBLE
+                    text = "停止"
+                    (background as? GradientDrawable)?.setColor(Color.argb(120, 239, 68, 68))
+                }
+            } else {
+                mainTv.text = "$fpsText FPS$ftPart · ${wattText} W · ${tempText}°C"
+                tagTv?.apply {
+                    visibility = View.VISIBLE
+                    text = "点按记录"
+                    (background as? GradientDrawable)?.setColor(Color.argb(44, 255, 255, 255))
+                }
             }
         }
 
-        if (!currentConfig.compactMode) {
+        if (mode == HudViewMode.STANDARD) {
             if (sample.cpuFreqMhz.isNotEmpty() || sample.gpuFreqMhz > 0) {
                 val cpuText = if (sample.cpuFreqMhz.isNotEmpty()) {
                     val freqStr = sample.cpuFreqMhz.joinToString("/") { mhz ->
@@ -391,7 +469,12 @@ class FloatingHudView(
                 } else {
                     ""
                 }
-                val parts = listOf(cpuText, gpuText, socText).filter { it.isNotEmpty() }
+                val rssText = if (sample.procRssMb > 0.0) {
+                    String.format(Locale.US, "RSS %.0fM", sample.procRssMb)
+                } else {
+                    ""
+                }
+                val parts = listOf(cpuText, gpuText, socText, rssText).filter { it.isNotEmpty() }
                 subTv.text = parts.joinToString(" · ")
             } else {
                 val curText = String.format(Locale.US, "%.0f", abs(sample.currentMa))
@@ -403,6 +486,71 @@ class FloatingHudView(
                 }
                 val appName = sample.foregroundLabel.ifBlank { "System" }
                 subTv.text = "${curText} mA · ${voltText} V · SoC $socText · $appName"
+            }
+        } else if (mode == HudViewMode.DETAILED) {
+            val cpuText = if (sample.cpuFreqMhz.isNotEmpty()) {
+                val freqStr = sample.cpuFreqMhz.joinToString("/") { mhz ->
+                    if (mhz > 0) String.format(Locale.US, "%.1f", mhz / 1000.0) else "-"
+                }
+                "CPU ${freqStr}G (${sample.cpuLoadPct.roundToInt()}%)"
+            } else {
+                ""
+            }
+            val gpuText = if (sample.gpuFreqMhz > 0) {
+                "GPU ${sample.gpuFreqMhz}M ${sample.gpuLoadPct.roundToInt()}%"
+            } else {
+                ""
+            }
+            val hwParts = listOf(cpuText, gpuText).filter { it.isNotEmpty() }
+            subTv.text = if (hwParts.isNotEmpty()) {
+                hwParts.joinToString(" · ")
+            } else {
+                sample.foregroundLabel.ifBlank { "System" }
+            }
+
+            val tempParts = buildList {
+                add(String.format(Locale.US, "电%.1f°", sample.batteryTempC))
+                if (sample.socTempC > 0.0) add(String.format(Locale.US, "SoC %.0f°", sample.socTempC))
+                if (sample.gpuTempC > 0.0) add(String.format(Locale.US, "GPU %.0f°", sample.gpuTempC))
+            }
+            val memParts = buildList {
+                if (sample.procRssMb > 0.0) {
+                    val thPart = if (sample.procThreads > 0) "(${sample.procThreads}T)" else ""
+                    add(String.format(Locale.US, "RSS %.0fM%s", sample.procRssMb, thPart))
+                }
+                if (sample.sysMemAvailMb > 0.0) {
+                    add(String.format(Locale.US, "余%.1fG", sample.sysMemAvailMb / 1024.0))
+                }
+            }
+            tertiaryText?.text = (tempParts + memParts).joinToString(" · ")
+
+            quaternaryText?.text = if (sample.topThreads.isNotEmpty()) {
+                val hot = sample.topThreads.take(3).joinToString(" · ") { t ->
+                    val name = if (t.name.length > 12) t.name.take(12) else t.name
+                    String.format(Locale.US, "%s %.0f%%@C%d", name, t.cpuPct, t.cpuCore)
+                }
+                "线程 $hot"
+            } else {
+                "线程 采样中..."
+            }
+
+            val schedTv = schedText
+            if (schedTv != null) {
+                if (sample.schedActive) {
+                    schedTv.visibility = View.VISIBLE
+                    schedTv.text = String.format(
+                        Locale.US,
+                        "KFAS %s · Perf %d · F%.1f/E%.1f/D%.1fms · %s",
+                        sample.schedMode.ifBlank { "-" },
+                        sample.schedPerf,
+                        sample.schedFrameUs / 1000.0,
+                        sample.schedExecUs / 1000.0,
+                        sample.schedDelayUs / 1000.0,
+                        sample.schedBottleneck.ifBlank { "OK" }
+                    )
+                } else {
+                    schedTv.visibility = View.GONE
+                }
             }
         }
     }
@@ -421,6 +569,9 @@ class FloatingHudView(
         statusTagText = null
         closeButton = null
         secondaryText = null
+        tertiaryText = null
+        quaternaryText = null
+        schedText = null
         layoutParams = null
         isAttached = false
     }

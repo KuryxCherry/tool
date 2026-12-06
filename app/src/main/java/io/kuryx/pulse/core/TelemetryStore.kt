@@ -41,9 +41,16 @@ class TelemetryStore(context: Context) {
                         .coerceIn(500L, 5000L)
                 )
 
+                val compact = ovObj?.optBoolean("compactMode", true) ?: true
+                val viewModeName = ovObj?.optString("viewMode", "").orEmpty()
+                val viewMode = runCatching {
+                    if (viewModeName.isNotEmpty()) HudViewMode.valueOf(viewModeName) else null
+                }.getOrNull() ?: if (compact) HudViewMode.COMPACT else HudViewMode.STANDARD
+
                 val overlay = OverlayConfig(
                     enabled = ovObj?.optBoolean("enabled", false) ?: false,
-                    compactMode = ovObj?.optBoolean("compactMode", true) ?: true,
+                    compactMode = viewMode == HudViewMode.COMPACT,
+                    viewMode = viewMode,
                     locked = ovObj?.optBoolean("locked", false) ?: false,
                     alpha = (ovObj?.optDouble("alpha", 0.88) ?: 0.88).toFloat().coerceIn(0.35f, 1.0f),
                     textScale = (ovObj?.optDouble("textScale", 1.0) ?: 1.0).toFloat().coerceIn(0.8f, 1.4f),
@@ -95,7 +102,8 @@ class TelemetryStore(context: Context) {
             }
             val ovObj = JSONObject().apply {
                 put("enabled", config.overlayConfig.enabled)
-                put("compactMode", config.overlayConfig.compactMode)
+                put("compactMode", config.overlayConfig.viewMode == HudViewMode.COMPACT)
+                put("viewMode", config.overlayConfig.viewMode.name)
                 put("locked", config.overlayConfig.locked)
                 put("alpha", safeDouble(config.overlayConfig.alpha.coerceIn(0.35f, 1.0f).toDouble()))
                 put("textScale", safeDouble(config.overlayConfig.textScale.coerceIn(0.8f, 1.4f).toDouble()))
@@ -144,9 +152,12 @@ class TelemetryStore(context: Context) {
     }
 
     private fun loadLegacyOverlayConfig(): OverlayConfig {
+        val compact = prefs.getBoolean("ov_compact", true)
+        val viewMode = if (compact) HudViewMode.COMPACT else HudViewMode.STANDARD
         return OverlayConfig(
             enabled = false,
-            compactMode = prefs.getBoolean("ov_compact", true),
+            compactMode = compact,
+            viewMode = viewMode,
             locked = prefs.getBoolean("ov_locked", false),
             alpha = prefs.getFloat("ov_alpha", 0.88f).coerceIn(0.35f, 1.0f),
             textScale = prefs.getFloat("ov_scale", 1.0f).coerceIn(0.8f, 1.4f),
@@ -371,6 +382,15 @@ class TelemetryStore(context: Context) {
             put("dropRatioPct", safeDouble(session.dropRatioPct))
             put("severeDropRatioPct", safeDouble(session.severeDropRatioPct))
             put("totalJankFrames", session.totalJankFrames)
+            put("avgFrameTimeMs", safeDouble(session.avgFrameTimeMs))
+            put("p50FrameTimeMs", safeDouble(session.p50FrameTimeMs))
+            put("p90FrameTimeMs", safeDouble(session.p90FrameTimeMs))
+            put("p95FrameTimeMs", safeDouble(session.p95FrameTimeMs))
+            put("p99FrameTimeMs", safeDouble(session.p99FrameTimeMs))
+            put("maxFrameTimeMs", safeDouble(session.maxFrameTimeMs))
+            put("frameTimeStdDevMs", safeDouble(session.frameTimeStdDevMs))
+            put("stutterCount", session.stutterCount)
+            put("severeStutterCount", session.severeStutterCount)
             put("avgPowerW", safeDouble(session.avgPowerW))
             put("peakPowerW", safeDouble(session.peakPowerW))
             put("powerStdDevW", safeDouble(session.powerStdDevW))
@@ -388,6 +408,12 @@ class TelemetryStore(context: Context) {
             put("peakGpuFreqMhz", session.peakGpuFreqMhz)
             put("avgGpuLoadPct", safeDouble(session.avgGpuLoadPct))
             put("peakGpuLoadPct", safeDouble(session.peakGpuLoadPct))
+            put("avgProcRssMb", safeDouble(session.avgProcRssMb))
+            put("peakProcRssMb", safeDouble(session.peakProcRssMb))
+            put("minProcRssMb", safeDouble(session.minProcRssMb))
+            put("rssDeltaMb", safeDouble(session.rssDeltaMb))
+            put("avgProcThreads", safeDouble(session.avgProcThreads))
+            put("minSysMemAvailMb", safeDouble(session.minSysMemAvailMb))
             put("hasSchedulerTelemetry", session.hasSchedulerTelemetry)
             put("schedulerMode", session.schedulerMode)
             put("avgSchedPerf", safeDouble(session.avgSchedPerf))
@@ -400,6 +426,46 @@ class TelemetryStore(context: Context) {
             put("schedPreRescuesTotal", session.schedPreRescuesTotal)
             put("schedBottleneckDist", session.schedBottleneckDist)
             put("envSnapshot", session.envSnapshot)
+
+            val bucketArr = JSONArray()
+            session.frameTimeBuckets.forEach { b ->
+                bucketArr.put(JSONObject().apply {
+                    put("label", b.label)
+                    put("count", b.count)
+                    put("ratioPct", safeDouble(b.ratioPct))
+                })
+            }
+            put("frameTimeBuckets", bucketArr)
+
+            val hitchArr = JSONArray()
+            session.hitchEvents.forEach { h ->
+                hitchArr.put(JSONObject().apply {
+                    put("e", safeDouble(h.elapsedSec.toDouble()))
+                    put("f", safeDouble(h.fps))
+                    put("ft", safeDouble(h.frameTimeMs))
+                    put("p", safeDouble(h.powerW))
+                    put("st", safeDouble(h.socTempC))
+                    put("th", h.cpuThrottled)
+                    put("gf", h.gpuFreqMhz)
+                    put("rss", safeDouble(h.procRssMb))
+                    put("tt", h.topThread)
+                })
+            }
+            put("hitchEvents", hitchArr)
+
+            val threadSummaryArr = JSONArray()
+            session.hotThreads.forEach { t ->
+                threadSummaryArr.put(JSONObject().apply {
+                    put("name", t.name)
+                    put("sampleCount", t.sampleCount)
+                    put("avgCpuPct", safeDouble(t.avgCpuPct))
+                    put("peakCpuPct", safeDouble(t.peakCpuPct))
+                    put("primaryCore", t.primaryCore)
+                    put("clusterDist", t.clusterDist)
+                    put("highLoadRatioPct", safeDouble(t.highLoadRatioPct))
+                })
+            }
+            put("hotThreads", threadSummaryArr)
 
             val clusterArr = JSONArray()
             session.clusterSummaries.forEach { cs ->
@@ -429,6 +495,7 @@ class TelemetryStore(context: Context) {
                     put("st", safeDouble(sample.socTempC))
                     put("pkg", sample.foregroundPkg)
                     if (sample.jankFrames > 0) put("jk", sample.jankFrames)
+                    if (sample.frameTimeMs > 0.0) put("ft", safeDouble(sample.frameTimeMs))
                     if (sample.gpuTempC > 0.0) put("gt", safeDouble(sample.gpuTempC))
                     if (sample.skinTempC > 0.0) put("skt", safeDouble(sample.skinTempC))
                     if (sample.cpuLoadPct > 0.0) put("cl", safeDouble(sample.cpuLoadPct))
@@ -443,6 +510,21 @@ class TelemetryStore(context: Context) {
                     }
                     if (sample.gpuFreqMhz > 0) put("gf", sample.gpuFreqMhz)
                     if (sample.gpuLoadPct > 0.0) put("gl", safeDouble(sample.gpuLoadPct))
+                    if (sample.procRssMb > 0.0) put("rss", safeDouble(sample.procRssMb))
+                    if (sample.procThreads > 0) put("thc", sample.procThreads)
+                    if (sample.sysMemAvailMb > 0.0) put("sma", safeDouble(sample.sysMemAvailMb))
+                    if (sample.topThreads.isNotEmpty()) {
+                        val thArr = JSONArray()
+                        sample.topThreads.forEach { t ->
+                            thArr.put(JSONObject().apply {
+                                put("i", t.tid)
+                                put("n", t.name)
+                                put("p", safeDouble(t.cpuPct))
+                                put("c", t.cpuCore)
+                            })
+                        }
+                        put("th", thArr)
+                    }
                     if (sample.schedBottleneck.isNotEmpty() || sample.schedFrameUs > 0 || sample.schedPerf > 0) {
                         put("sp", sample.schedPerf)
                         put("sbn", sample.schedBottleneck)
@@ -482,6 +564,7 @@ class TelemetryStore(context: Context) {
                             socTempC = safeReadDouble(s, "st"),
                             foregroundPkg = s.optString("pkg", ""),
                             jankFrames = s.optInt("jk", 0),
+                            frameTimeMs = safeReadDouble(s, "ft"),
                             gpuTempC = safeReadDouble(s, "gt"),
                             skinTempC = safeReadDouble(s, "skt"),
                             cpuLoadPct = safeReadDouble(s, "cl"),
@@ -490,6 +573,10 @@ class TelemetryStore(context: Context) {
                             cpuClusterLoadPct = readDoubleList(s.optJSONArray("ccl")),
                             gpuFreqMhz = s.optInt("gf", 0),
                             gpuLoadPct = safeReadDouble(s, "gl"),
+                            procRssMb = safeReadDouble(s, "rss"),
+                            procThreads = s.optInt("thc", 0),
+                            sysMemAvailMb = safeReadDouble(s, "sma"),
+                            topThreads = readHotThreads(s.optJSONArray("th")),
                             schedPerf = s.optInt("sp", 0),
                             schedBottleneck = s.optString("sbn", ""),
                             schedCritBusyPct = s.optInt("scb", 0),
@@ -523,6 +610,55 @@ class TelemetryStore(context: Context) {
                     )
                 }
 
+                val bucketArr = obj.optJSONArray("frameTimeBuckets") ?: JSONArray()
+                val frameTimeBuckets = ArrayList<FrameTimeBucket>(bucketArr.length())
+                for (i in 0 until bucketArr.length()) {
+                    val b = bucketArr.getJSONObject(i)
+                    frameTimeBuckets.add(
+                        FrameTimeBucket(
+                            label = b.optString("label", ""),
+                            count = b.optInt("count", 0),
+                            ratioPct = safeReadDouble(b, "ratioPct")
+                        )
+                    )
+                }
+
+                val hitchArr = obj.optJSONArray("hitchEvents") ?: JSONArray()
+                val hitchEvents = ArrayList<FrameHitchEvent>(hitchArr.length())
+                for (i in 0 until hitchArr.length()) {
+                    val h = hitchArr.getJSONObject(i)
+                    hitchEvents.add(
+                        FrameHitchEvent(
+                            elapsedSec = safeReadDouble(h, "e").toFloat(),
+                            fps = safeReadDouble(h, "f"),
+                            frameTimeMs = safeReadDouble(h, "ft"),
+                            powerW = safeReadDouble(h, "p"),
+                            socTempC = safeReadDouble(h, "st"),
+                            cpuThrottled = h.optBoolean("th", false),
+                            gpuFreqMhz = h.optInt("gf", 0),
+                            procRssMb = safeReadDouble(h, "rss"),
+                            topThread = h.optString("tt", "")
+                        )
+                    )
+                }
+
+                val hotThreadArr = obj.optJSONArray("hotThreads") ?: JSONArray()
+                val hotThreads = ArrayList<ThreadBenchmarkSummary>(hotThreadArr.length())
+                for (i in 0 until hotThreadArr.length()) {
+                    val t = hotThreadArr.getJSONObject(i)
+                    hotThreads.add(
+                        ThreadBenchmarkSummary(
+                            name = t.optString("name", ""),
+                            sampleCount = t.optInt("sampleCount", 0),
+                            avgCpuPct = safeReadDouble(t, "avgCpuPct"),
+                            peakCpuPct = safeReadDouble(t, "peakCpuPct"),
+                            primaryCore = t.optInt("primaryCore", 0),
+                            clusterDist = t.optString("clusterDist", ""),
+                            highLoadRatioPct = safeReadDouble(t, "highLoadRatioPct")
+                        )
+                    )
+                }
+
                 BenchmarkSession(
                     id = obj.getString("id"),
                     targetPkg = obj.optString("targetPkg", ""),
@@ -545,6 +681,17 @@ class TelemetryStore(context: Context) {
                     fpsStdDev = safeReadDouble(obj, "fpsStdDev"),
                     severeDropRatioPct = safeReadDouble(obj, "severeDropRatioPct"),
                     totalJankFrames = obj.optInt("totalJankFrames", 0),
+                    avgFrameTimeMs = safeReadDouble(obj, "avgFrameTimeMs"),
+                    p50FrameTimeMs = safeReadDouble(obj, "p50FrameTimeMs"),
+                    p90FrameTimeMs = safeReadDouble(obj, "p90FrameTimeMs"),
+                    p95FrameTimeMs = safeReadDouble(obj, "p95FrameTimeMs"),
+                    p99FrameTimeMs = safeReadDouble(obj, "p99FrameTimeMs"),
+                    maxFrameTimeMs = safeReadDouble(obj, "maxFrameTimeMs"),
+                    frameTimeStdDevMs = safeReadDouble(obj, "frameTimeStdDevMs"),
+                    frameTimeBuckets = frameTimeBuckets,
+                    stutterCount = obj.optInt("stutterCount", 0),
+                    severeStutterCount = obj.optInt("severeStutterCount", 0),
+                    hitchEvents = hitchEvents,
                     powerStdDevW = safeReadDouble(obj, "powerStdDevW"),
                     totalEnergyMwh = safeReadDouble(obj, "totalEnergyMwh"),
                     avgBatteryTempC = safeReadDouble(obj, "avgBatteryTempC"),
@@ -558,6 +705,13 @@ class TelemetryStore(context: Context) {
                     peakGpuFreqMhz = obj.optInt("peakGpuFreqMhz", 0),
                     avgGpuLoadPct = safeReadDouble(obj, "avgGpuLoadPct"),
                     peakGpuLoadPct = safeReadDouble(obj, "peakGpuLoadPct"),
+                    avgProcRssMb = safeReadDouble(obj, "avgProcRssMb"),
+                    peakProcRssMb = safeReadDouble(obj, "peakProcRssMb"),
+                    minProcRssMb = safeReadDouble(obj, "minProcRssMb"),
+                    rssDeltaMb = safeReadDouble(obj, "rssDeltaMb"),
+                    avgProcThreads = safeReadDouble(obj, "avgProcThreads"),
+                    minSysMemAvailMb = safeReadDouble(obj, "minSysMemAvailMb"),
+                    hotThreads = hotThreads,
                     hasSchedulerTelemetry = obj.optBoolean("hasSchedulerTelemetry", false),
                     schedulerMode = obj.optString("schedulerMode", ""),
                     avgSchedPerf = safeReadDouble(obj, "avgSchedPerf"),
@@ -671,6 +825,56 @@ class TelemetryStore(context: Context) {
             .append(", avg_load_pct=").append(fmt(session.avgGpuLoadPct, 1))
             .append(", peak_load_pct=").append(fmt(session.peakGpuLoadPct, 1))
             .append('\n')
+        if (session.avgFrameTimeMs > 0.0) {
+            sb.append("# frametime_stats: avg_ms=").append(fmt(session.avgFrameTimeMs, 2))
+                .append(", p50_ms=").append(fmt(session.p50FrameTimeMs, 2))
+                .append(", p90_ms=").append(fmt(session.p90FrameTimeMs, 2))
+                .append(", p95_ms=").append(fmt(session.p95FrameTimeMs, 2))
+                .append(", p99_ms=").append(fmt(session.p99FrameTimeMs, 2))
+                .append(", max_ms=").append(fmt(session.maxFrameTimeMs, 2))
+                .append(", std_dev_ms=").append(fmt(session.frameTimeStdDevMs, 2))
+                .append(", stutter_cnt=").append(session.stutterCount)
+                .append(", severe_stutter_cnt=").append(session.severeStutterCount)
+                .append('\n')
+        }
+        if (session.frameTimeBuckets.isNotEmpty()) {
+            sb.append("# frametime_dist: ")
+                .append(
+                    session.frameTimeBuckets.joinToString(" | ") { b ->
+                        "${b.label}=${b.count}(${fmt(b.ratioPct, 1)}%)"
+                    }
+                )
+                .append('\n')
+        }
+        if (session.peakProcRssMb > 0.0 || session.minSysMemAvailMb > 0.0) {
+            sb.append("# memory_stats: avg_rss_mb=").append(fmt(session.avgProcRssMb, 1))
+                .append(", peak_rss_mb=").append(fmt(session.peakProcRssMb, 1))
+                .append(", min_rss_mb=").append(fmt(session.minProcRssMb, 1))
+                .append(", rss_delta_mb=").append(fmt(session.rssDeltaMb, 1))
+                .append(", avg_threads=").append(fmt(session.avgProcThreads, 1))
+                .append(", min_sys_avail_mb=").append(fmt(session.minSysMemAvailMb, 0))
+                .append('\n')
+        }
+        session.hotThreads.forEachIndexed { idx, t ->
+            sb.append("# hot_thread_").append(idx + 1).append(": name=").append(t.name)
+                .append(", avg_cpu_pct=").append(fmt(t.avgCpuPct, 1))
+                .append(", peak_cpu_pct=").append(fmt(t.peakCpuPct, 1))
+                .append(", high_load_pct=").append(fmt(t.highLoadRatioPct, 1))
+                .append(", primary_core=C").append(t.primaryCore)
+                .append(", clusters=").append(t.clusterDist)
+                .append('\n')
+        }
+        session.hitchEvents.forEachIndexed { idx, h ->
+            sb.append("# hitch_").append(idx + 1).append(": t=").append(fmt(h.elapsedSec.toDouble(), 1))
+                .append("s, fps=").append(fmt(h.fps, 1))
+                .append(", ft_ms=").append(fmt(h.frameTimeMs, 1))
+                .append(", soc_c=").append(fmt(h.socTempC, 1))
+                .append(", throttled=").append(h.cpuThrottled)
+                .append(", gpu_mhz=").append(h.gpuFreqMhz)
+                .append(", rss_mb=").append(fmt(h.procRssMb, 0))
+                .append(", top_thread=").append(h.topThread)
+                .append('\n')
+        }
         if (session.hasSchedulerTelemetry) {
             sb.append("# scheduler: mode=").append(session.schedulerMode)
                 .append(", avg_perf=").append(fmt(session.avgSchedPerf, 0))
@@ -699,7 +903,7 @@ class TelemetryStore(context: Context) {
                 .append(",cpu").append(i).append("_cap_mhz")
                 .append(",cpu").append(i).append("_load_pct")
         }
-        sb.append(",gpu_mhz,gpu_load_pct")
+        sb.append(",gpu_mhz,gpu_load_pct,frame_time_ms,proc_rss_mb,proc_threads,sys_avail_mb,top_threads")
         if (session.hasSchedulerTelemetry) {
             sb.append(",sched_perf,sched_bn,sched_crit_busy_pct,sched_frame_us,sched_exec_us,sched_delay_us,sched_dq_wait_us,sched_dropped,sched_rescues,sched_pre_rescues")
         }
@@ -723,8 +927,16 @@ class TelemetryStore(context: Context) {
                     .append(',').append(s.cpuCapMhz.getOrElse(i) { 0 })
                     .append(',').append(fmt(s.cpuClusterLoadPct.getOrElse(i) { 0.0 }, 1))
             }
+            val topThreadStr = s.topThreads.joinToString(";") { t ->
+                "${t.name.replace(',', '_')}@C${t.cpuCore}:${fmt(t.cpuPct, 1)}%"
+            }
             sb.append(',').append(s.gpuFreqMhz)
                 .append(',').append(fmt(s.gpuLoadPct, 1))
+                .append(',').append(fmt(s.frameTimeMs, 2))
+                .append(',').append(fmt(s.procRssMb, 1))
+                .append(',').append(s.procThreads)
+                .append(',').append(fmt(s.sysMemAvailMb, 0))
+                .append(',').append(topThreadStr)
             if (session.hasSchedulerTelemetry) {
                 sb.append(',').append(s.schedPerf)
                     .append(',').append(s.schedBottleneck.replace(',', '_'))
@@ -820,6 +1032,74 @@ class TelemetryStore(context: Context) {
                 )
             )
         }
+        if (session.avgFrameTimeMs > 0.0) {
+            sb.append(
+                String.format(
+                    Locale.US,
+                    "帧时间: 均 %.1fms · P50 %.1f · P90 %.1f · P95 %.1f · P99 %.1f · 峰 %.1fms · σ %.2f · 毛刺 %d (严重 %d)\n",
+                    session.avgFrameTimeMs,
+                    session.p50FrameTimeMs,
+                    session.p90FrameTimeMs,
+                    session.p95FrameTimeMs,
+                    session.p99FrameTimeMs,
+                    session.maxFrameTimeMs,
+                    session.frameTimeStdDevMs,
+                    session.stutterCount,
+                    session.severeStutterCount
+                )
+            )
+        }
+        if (session.peakProcRssMb > 0.0) {
+            sb.append(
+                String.format(
+                    Locale.US,
+                    "内存: RSS 均%.0f/峰%.0f MB (变化 %+.0f MB) · 均线程 %.0f · 系统最低可用 %.0f MB\n",
+                    session.avgProcRssMb,
+                    session.peakProcRssMb,
+                    session.rssDeltaMb,
+                    session.avgProcThreads,
+                    session.minSysMemAvailMb
+                )
+            )
+        }
+        if (session.hotThreads.isNotEmpty()) {
+            sb.append("热点线程 Top 5:\n")
+            session.hotThreads.take(5).forEach { t ->
+                sb.append(
+                    String.format(
+                        Locale.US,
+                        "  %s: 均 %.1f%% · 峰 %.1f%% · ≥80%%占比 %.0f%% · 主核 C%d (%s)\n",
+                        t.name,
+                        t.avgCpuPct,
+                        t.peakCpuPct,
+                        t.highLoadRatioPct,
+                        t.primaryCore,
+                        t.clusterDist
+                    )
+                )
+            }
+        }
+        if (session.hitchEvents.isNotEmpty()) {
+            sb.append("毛刺时间对齐 (Top 5):\n")
+            session.hitchEvents.sortedByDescending { it.frameTimeMs }.take(5).sortedBy { it.elapsedSec }.forEach { h ->
+                val thStr = if (h.cpuThrottled) "限频" else "未限频"
+                val threadPart = if (h.topThread.isNotEmpty()) " · ${h.topThread}" else ""
+                sb.append(
+                    String.format(
+                        Locale.US,
+                        "  %.0fs: %.1f FPS (%.1fms) · SoC %.1f°C · %s · GPU %dM · RSS %.0fM%s\n",
+                        h.elapsedSec,
+                        h.fps,
+                        h.frameTimeMs,
+                        h.socTempC,
+                        thStr,
+                        h.gpuFreqMhz,
+                        h.procRssMb,
+                        threadPart
+                    )
+                )
+            }
+        }
         if (session.hasSchedulerTelemetry) {
             sb.append(
                 String.format(
@@ -882,6 +1162,23 @@ class TelemetryStore(context: Context) {
                 .append(fmt(s.avgFps, 1)).append('\n')
         }
         return sb.toString()
+    }
+
+    private fun readHotThreads(arr: JSONArray?): List<HotThreadSample> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val list = ArrayList<HotThreadSample>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            list.add(
+                HotThreadSample(
+                    tid = o.optInt("i", 0),
+                    name = o.optString("n", ""),
+                    cpuPct = safeReadDouble(o, "p"),
+                    cpuCore = o.optInt("c", 0)
+                )
+            )
+        }
+        return list
     }
 
     private fun readIntList(arr: JSONArray?): List<Int> {
