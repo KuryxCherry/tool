@@ -38,7 +38,8 @@ data class OverlayConfig(
 data class MonitorConfig(
     val dailyEnabled: Boolean = false,
     val dailyIntervalMs: Long = 5000L,
-    val startDailyOnBoot: Boolean = false,
+    val startDailyOnBoot: Boolean = true,
+    val keepAliveEnabled: Boolean = true,
     val showPowerInNotification: Boolean = true,
     val notifIntervalMs: Long = 10000L,
     val autoResetAfterCharge: Boolean = true,

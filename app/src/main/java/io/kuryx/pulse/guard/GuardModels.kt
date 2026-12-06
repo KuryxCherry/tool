@@ -40,6 +40,7 @@ enum class AppFilterType(val label: String) {
     SYSTEM("系统"),
     ALL("全部"),
     ACTIVE_SELECTED("已启用"),
+    INACTIVE_UNSELECTED("未启用"),
     FROZEN_ONLY("已冻结"),
     UNFROZEN_ONLY("未冻结")
 }

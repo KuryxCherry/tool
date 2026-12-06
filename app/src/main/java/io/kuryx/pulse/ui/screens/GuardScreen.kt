@@ -113,12 +113,18 @@ fun GuardScreen(
     }
 
     LaunchedEffect(selectedSubTab) {
-        if (selectedSubTab == GuardSubTab.FREEZE && filterType == AppFilterType.ACTIVE_SELECTED) {
-            filterType = AppFilterType.THIRD_PARTY
-        } else if (selectedSubTab != GuardSubTab.FREEZE &&
-            (filterType == AppFilterType.FROZEN_ONLY || filterType == AppFilterType.UNFROZEN_ONLY)
-        ) {
-            filterType = AppFilterType.THIRD_PARTY
+        if (selectedSubTab == GuardSubTab.FREEZE) {
+            if (filterType == AppFilterType.ACTIVE_SELECTED) {
+                filterType = AppFilterType.FROZEN_ONLY
+            } else if (filterType == AppFilterType.INACTIVE_UNSELECTED) {
+                filterType = AppFilterType.UNFROZEN_ONLY
+            }
+        } else {
+            if (filterType == AppFilterType.FROZEN_ONLY) {
+                filterType = AppFilterType.ACTIVE_SELECTED
+            } else if (filterType == AppFilterType.UNFROZEN_ONLY) {
+                filterType = AppFilterType.INACTIVE_UNSELECTED
+            }
         }
     }
 
@@ -143,7 +149,8 @@ fun GuardScreen(
                 AppFilterType.THIRD_PARTY,
                 AppFilterType.SYSTEM,
                 AppFilterType.ALL,
-                AppFilterType.ACTIVE_SELECTED
+                AppFilterType.ACTIVE_SELECTED,
+                AppFilterType.INACTIVE_UNSELECTED
             )
         }
     }
@@ -178,6 +185,8 @@ fun GuardScreen(
                 AppFilterType.SYSTEM -> app.isSystem
                 AppFilterType.ALL -> true
                 AppFilterType.ACTIVE_SELECTED -> app.packageName in activeSet
+                AppFilterType.INACTIVE_UNSELECTED ->
+                    app.packageName !in activeSet && !GuardContract.isProtectedCorePackage(app.packageName)
                 AppFilterType.FROZEN_ONLY -> app.isFrozen
                 AppFilterType.UNFROZEN_ONLY -> !app.isFrozen
             }
@@ -188,7 +197,8 @@ fun GuardScreen(
         }
 
         val comparator = when (sortType) {
-            AppSortType.DEFAULT -> compareByDescending<ManagedAppInfo> { it.hasLauncher }
+            AppSortType.DEFAULT -> compareByDescending<ManagedAppInfo> { !it.isSystem && it.hasLauncher }
+                .thenByDescending { it.hasLauncher }
                 .thenBy { it.label.lowercase(Locale.getDefault()) }
                 .thenBy { it.packageName }
             AppSortType.SELECTED_FIRST -> compareByDescending<ManagedAppInfo> {

@@ -1,16 +1,21 @@
 package io.kuryx.pulse.xposed
 
+import android.annotation.SuppressLint
 import android.app.usage.UsageEvents
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Binder
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.os.UserHandle
 import android.util.Log
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
@@ -32,6 +37,11 @@ class PulseXposedEntry : XposedModule() {
         private const val TASK_EVENT_DEDUP_MS = 600L
         private const val ACTIVITY_STOPPED_EVENT = UsageEvents.Event.ACTIVITY_STOPPED
         private const val ACTIVITY_DESTROYED_EVENT = UsageEvents.Event.ACTIVITY_STOPPED + 1
+        private const val MONITOR_PROCESS_NAME = "io.kuryx.pulse:monitor"
+        private const val MONITOR_SERVICE_CLASS = "io.kuryx.pulse.service.MonitorService"
+        private const val ACTION_REVIVE_DAILY = "io.kuryx.pulse.ACTION_REVIVE_DAILY"
+        private const val REVIVE_WINDOW_MS = 120_000L
+        private const val MAX_REVIVES_PER_WINDOW = 3
     }
 
     @Volatile
@@ -64,6 +74,25 @@ class PulseXposedEntry : XposedModule() {
     @Volatile
     private var autoRefreezePackages: Set<String> = emptySet()
 
+    @Volatile
+    private var dailyKeepAlive: Boolean = false
+
+    @Volatile
+    private var monitorProcessAlive: Boolean = false
+
+    @Volatile
+    private var receiversRegistered: Boolean = false
+
+    @Volatile
+    private var keepAliveSysReceiver: BroadcastReceiver? = null
+
+    @Volatile
+    private var keepAlivePkgReceiver: BroadcastReceiver? = null
+
+    private val reviveLock = Any()
+    private val reviveTimestampsMs = ArrayDeque<Long>()
+    private var reviveRunnable: Runnable? = null
+
     private var workerThread: HandlerThread? = null
 
     @Volatile
@@ -84,6 +113,9 @@ class PulseXposedEntry : XposedModule() {
     // Reflection caches resolved lazily against host ClassLoader.
     @Volatile
     private var processRecordInfoField: Field? = null
+
+    @Volatile
+    private var processRecordNameField: Field? = null
 
     @Volatile
     private var activityRecordPkgField: Field? = null
@@ -141,11 +173,13 @@ class PulseXposedEntry : XposedModule() {
         workerHandler = null
         workerThread?.quitSafely()
         workerThread = null
+        unregisterKeepAliveReceivers()
 
         val savedState = java.util.HashMap<String, Any>()
         hostClassLoader?.let { savedState["hostClassLoader"] = it }
         amsInstance?.let { savedState["amsInstance"] = it }
         savedState["activeFg"] = java.util.ArrayList<String>(activityTokens.keys)
+        savedState["monitorAlive"] = java.lang.Boolean.valueOf(monitorProcessAlive)
         val seqSnapshot = synchronized(cmdLock) { lastHandledCmdSeq }
         savedState["lastCmdSeq"] = java.lang.Long.valueOf(seqSnapshot)
         param.setSavedInstanceState(savedState)
@@ -183,6 +217,7 @@ class PulseXposedEntry : XposedModule() {
         hostClassLoader = cl
 
         val ams = saved["amsInstance"]
+        monitorProcessAlive = (saved["monitorAlive"] as? Boolean) ?: false
         if (ams != null) {
             captureAms(ams)
         }
@@ -258,6 +293,13 @@ class PulseXposedEntry : XposedModule() {
         autoRefreezePackages = GuardContract.decodePackages(
             prefs.getString(GuardContract.KEY_AUTO_REFREEZE_PACKAGES, "")
         )
+        val prevKeepAlive = dailyKeepAlive
+        dailyKeepAlive = prefs.getBoolean(GuardContract.KEY_DAILY_KEEP_ALIVE, false)
+        if (dailyKeepAlive && !monitorProcessAlive && amsContext != null) {
+            scheduleMonitorRevive(if (prevKeepAlive) "config_sync" else "keepalive_enabled", 2_500L)
+        } else if (!dailyKeepAlive) {
+            cancelPendingRevive()
+        }
     }
 
     private fun maybeDispatchFreezeCommand(prefs: SharedPreferences) {
@@ -284,8 +326,63 @@ class PulseXposedEntry : XposedModule() {
         installAmsHook(cl)
         installActivityUsageHook(cl)
         installProcessStartHooks(cl)
+        installMonitorProcessTrackHooks(cl)
         installRemoveTaskHook(cl)
         installNotifyTaskRemovedHook(cl)
+    }
+
+    private fun installMonitorProcessTrackHooks(cl: ClassLoader) {
+        try {
+            val processListClass = Class.forName("com.android.server.am.ProcessList", false, cl)
+
+            val addMethods = processListClass.declaredMethods.filter { m ->
+                m.name == "addProcessNameLocked" &&
+                    m.parameterTypes.any { it.name == "com.android.server.am.ProcessRecord" }
+            }
+            for (method in addMethods) {
+                val prIdx = method.parameterTypes.indexOfFirst { it.name == "com.android.server.am.ProcessRecord" }
+                hookHandles += hook(method)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val res = chain.proceed()
+                        runCatching {
+                            val pr = chain.getArg(prIdx)
+                            if (extractProcessName(pr) == MONITOR_PROCESS_NAME) {
+                                monitorProcessAlive = true
+                                cancelPendingRevive()
+                            }
+                        }
+                        res
+                    })
+            }
+
+            val removeMethods = processListClass.declaredMethods.filter { m ->
+                m.name == "removeProcessNameLocked" &&
+                    m.parameterTypes.any { it == String::class.java }
+            }
+            for (method in removeMethods) {
+                val strIdx = method.parameterTypes.indexOfFirst { it == String::class.java }
+                val prIdx = method.parameterTypes.indexOfFirst { it.name == "com.android.server.am.ProcessRecord" }
+                hookHandles += hook(method)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val res = chain.proceed()
+                        runCatching {
+                            val name = (if (strIdx >= 0) chain.getArg(strIdx) as? String else null)
+                                ?: (if (prIdx >= 0) extractProcessName(chain.getArg(prIdx)) else null)
+                            if (name == MONITOR_PROCESS_NAME) {
+                                monitorProcessAlive = false
+                                if (dailyKeepAlive) {
+                                    scheduleMonitorRevive("process_removed", 3_500L)
+                                }
+                            }
+                        }
+                        res
+                    })
+            }
+        } catch (t: Throwable) {
+            logW("Failed to install monitor process track hooks", t)
+        }
     }
 
     private fun installAmsHook(cl: ClassLoader) {
@@ -697,6 +794,7 @@ class PulseXposedEntry : XposedModule() {
             val ctx = ctxField?.get(ams) as? Context
             if (ctx != null) {
                 amsContext = ctx
+                registerKeepAliveReceiversIfNeeded(ctx)
             }
         }
         runCatching {
@@ -707,6 +805,160 @@ class PulseXposedEntry : XposedModule() {
             )
             m.isAccessible = true
             forceStopMethod = m
+        }
+    }
+
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private fun registerKeepAliveReceiversIfNeeded(ctx: Context) {
+        synchronized(reviveLock) {
+            if (receiversRegistered) return
+            receiversRegistered = true
+        }
+        val sysReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_USER_UNLOCKED,
+                    Intent.ACTION_BOOT_COMPLETED -> {
+                        if (dailyKeepAlive && !monitorProcessAlive) {
+                            scheduleMonitorRevive("boot_unlocked", 4_000L)
+                        }
+                    }
+                    Intent.ACTION_SCREEN_ON -> {
+                        if (dailyKeepAlive && !monitorProcessAlive) {
+                            scheduleMonitorRevive("screen_on_heal", 2_000L)
+                        }
+                    }
+                }
+            }
+        }
+        val pkgReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == Intent.ACTION_PACKAGE_REPLACED &&
+                    intent.data?.schemeSpecificPart == GuardContract.SELF_PACKAGE &&
+                    dailyKeepAlive
+                ) {
+                    monitorProcessAlive = false
+                    scheduleMonitorRevive("pkg_replaced", 2_500L)
+                }
+            }
+        }
+
+        val sysFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_USER_UNLOCKED)
+            addAction(Intent.ACTION_BOOT_COMPLETED)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        val pkgFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addDataScheme("package")
+        }
+
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ctx.registerReceiver(sysReceiver, sysFilter, Context.RECEIVER_EXPORTED)
+                ctx.registerReceiver(pkgReceiver, pkgFilter, Context.RECEIVER_EXPORTED)
+            } else {
+                ctx.registerReceiver(sysReceiver, sysFilter)
+                ctx.registerReceiver(pkgReceiver, pkgFilter)
+            }
+            keepAliveSysReceiver = sysReceiver
+            keepAlivePkgReceiver = pkgReceiver
+        }.onFailure { t ->
+            synchronized(reviveLock) { receiversRegistered = false }
+            logW("Failed to register keep-alive receivers", t)
+        }
+    }
+
+    private fun unregisterKeepAliveReceivers() {
+        val ctx = amsContext
+        val sysR = keepAliveSysReceiver
+        val pkgR = keepAlivePkgReceiver
+        keepAliveSysReceiver = null
+        keepAlivePkgReceiver = null
+        synchronized(reviveLock) {
+            receiversRegistered = false
+        }
+        cancelPendingRevive()
+        if (ctx != null) {
+            if (sysR != null) runCatching { ctx.unregisterReceiver(sysR) }
+            if (pkgR != null) runCatching { ctx.unregisterReceiver(pkgR) }
+        }
+    }
+
+    private fun cancelPendingRevive() {
+        val handler = workerHandler ?: return
+        synchronized(reviveLock) {
+            reviveRunnable?.let { handler.removeCallbacks(it) }
+            reviveRunnable = null
+        }
+    }
+
+    private fun scheduleMonitorRevive(reason: String, delayMs: Long) {
+        val handler = workerHandler ?: return
+        synchronized(reviveLock) {
+            reviveRunnable?.let { handler.removeCallbacks(it) }
+            val task = Runnable {
+                synchronized(reviveLock) {
+                    reviveRunnable = null
+                }
+                reviveMonitorServiceInternal(reason)
+            }
+            reviveRunnable = task
+            handler.postDelayed(task, delayMs)
+        }
+    }
+
+    private fun reviveMonitorServiceInternal(reason: String) {
+        if (!dailyKeepAlive || monitorProcessAlive) return
+        val ctx = amsContext ?: return
+
+        val allowed = synchronized(reviveLock) {
+            val now = SystemClock.elapsedRealtime()
+            while (reviveTimestampsMs.isNotEmpty() && (now - reviveTimestampsMs.first()) > REVIVE_WINDOW_MS) {
+                reviveTimestampsMs.removeFirst()
+            }
+            if (reviveTimestampsMs.size >= MAX_REVIVES_PER_WINDOW) {
+                false
+            } else {
+                reviveTimestampsMs.addLast(now)
+                true
+            }
+        }
+        if (!allowed) {
+            logW("Skipped monitor revive ($reason): rate limited")
+            return
+        }
+
+        val token = Binder.clearCallingIdentity()
+        try {
+            val appInfo = runCatching {
+                ctx.packageManager.getApplicationInfo(GuardContract.SELF_PACKAGE, 0)
+            }.getOrNull() ?: return
+            if (!appInfo.enabled) return
+
+            val intent = Intent(ACTION_REVIVE_DAILY).apply {
+                component = ComponentName(GuardContract.SELF_PACKAGE, MONITOR_SERVICE_CLASS)
+            }
+            val startedViaUser = runCatching {
+                val userHandleOf = UserHandle::class.java.getMethod("of", Int::class.javaPrimitiveType)
+                val user0 = userHandleOf.invoke(null, 0) as UserHandle
+                val startAsUser = Context::class.java.getMethod(
+                    "startForegroundServiceAsUser",
+                    Intent::class.java,
+                    UserHandle::class.java
+                )
+                startAsUser.invoke(ctx, intent, user0)
+                true
+            }.getOrDefault(false)
+
+            if (!startedViaUser) {
+                ctx.startForegroundService(intent)
+            }
+            logI("Revived Pulse monitor service ($reason)")
+        } catch (t: Throwable) {
+            logW("Failed to revive Pulse monitor service ($reason)", t)
+        } finally {
+            Binder.restoreCallingIdentity(token)
         }
     }
 
@@ -726,6 +978,15 @@ class PulseXposedEntry : XposedModule() {
         } ?: return null
         val appInfo = field.get(processRecord) as? ApplicationInfo ?: return null
         return appInfo.packageName
+    }
+
+    private fun extractProcessName(processRecord: Any?): String? {
+        if (processRecord == null) return null
+        val field = processRecordNameField ?: (
+            findFieldInHierarchy(processRecord.javaClass, "processName")
+                ?: findFieldInHierarchy(processRecord.javaClass, "mProcessName")
+            )?.also { processRecordNameField = it } ?: return null
+        return field.get(processRecord) as? String
     }
 
     private fun extractActivityPackage(activityRecord: Any): String? {
@@ -823,6 +1084,7 @@ class PulseXposedEntry : XposedModule() {
 
     private fun clearReflectionCaches() {
         processRecordInfoField = null
+        processRecordNameField = null
         activityRecordPkgField = null
         activityRecordInfoField = null
         taskUserIdField = null

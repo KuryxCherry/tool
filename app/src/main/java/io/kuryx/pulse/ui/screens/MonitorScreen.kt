@@ -120,9 +120,9 @@ fun MonitorScreen(
                             )
                             Text(
                                 text = if (dailyMonitoring) {
-                                    "独立轻量进程 · 零 Root · 息屏零唤醒"
+                                    "后台监测运行中 · 息屏自动统计待机"
                                 } else {
-                                    "开启后后台低占用记录亮屏与待机功耗"
+                                    "开启后后台记录亮屏、待机与软件耗电"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = contentColor.copy(alpha = 0.78f),

@@ -6,6 +6,7 @@ import android.os.Bundle
 import io.github.libxposed.service.HookedTarget
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
+import io.kuryx.pulse.core.TelemetryStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +22,7 @@ object PulseXposedBridge {
         Thread(runnable, "PulseXposedSync").apply { isDaemon = true }
     }
 
+    private lateinit var appContext: Context
     private lateinit var localPrefs: SharedPreferences
 
     @Volatile
@@ -31,7 +33,8 @@ object PulseXposedBridge {
 
     fun init(context: Context) {
         if (!initialized.compareAndSet(false, true)) return
-        localPrefs = context.applicationContext.getSharedPreferences(
+        appContext = context.applicationContext
+        localPrefs = appContext.getSharedPreferences(
             GuardContract.LOCAL_PREF_NAME,
             Context.MODE_PRIVATE
         )
@@ -51,8 +54,15 @@ object PulseXposedBridge {
                     supportsHotReload = api >= XposedService.API_102
                 )
                 val snapshot = loadConfig()
+                val monitorCfg = runCatching { TelemetryStore(appContext).loadMonitorConfig() }.getOrNull()
+                val keepAlive = if (monitorCfg != null) {
+                    monitorCfg.dailyEnabled && monitorCfg.keepAliveEnabled
+                } else {
+                    localPrefs.getBoolean(GuardContract.KEY_DAILY_KEEP_ALIVE, false)
+                }
+                localPrefs.edit().putBoolean(GuardContract.KEY_DAILY_KEEP_ALIVE, keepAlive).apply()
                 ioExecutor.execute {
-                    pushConfigToRemote(service, snapshot)
+                    pushConfigToRemote(service, snapshot, keepAlive)
                 }
             }
 
@@ -98,9 +108,24 @@ object PulseXposedBridge {
             .putString(GuardContract.KEY_AUTO_REFREEZE_PACKAGES, refreezeRaw)
             .apply()
 
+        val keepAlive = localPrefs.getBoolean(GuardContract.KEY_DAILY_KEEP_ALIVE, false)
         val service = currentService ?: return
         ioExecutor.execute {
-            pushConfigToRemote(service, config)
+            pushConfigToRemote(service, config, keepAlive)
+        }
+    }
+
+    fun setDailyKeepAlive(enabled: Boolean) {
+        if (!::localPrefs.isInitialized) return
+        localPrefs.edit().putBoolean(GuardContract.KEY_DAILY_KEEP_ALIVE, enabled).apply()
+        val service = currentService ?: return
+        ioExecutor.execute {
+            runCatching {
+                val remote = service.getRemotePreferences(GuardContract.PREF_GROUP)
+                remote.edit()
+                    .putBoolean(GuardContract.KEY_DAILY_KEEP_ALIVE, enabled)
+                    .commit()
+            }
         }
     }
 
@@ -228,7 +253,7 @@ object PulseXposedBridge {
         }
     }
 
-    private fun pushConfigToRemote(service: XposedService, config: GuardConfig) {
+    private fun pushConfigToRemote(service: XposedService, config: GuardConfig, dailyKeepAlive: Boolean) {
         runCatching {
             val remote = service.getRemotePreferences(GuardContract.PREF_GROUP)
             remote.edit()
@@ -247,6 +272,7 @@ object PulseXposedBridge {
                     GuardContract.KEY_AUTO_REFREEZE_PACKAGES,
                     GuardContract.encodePackages(config.autoRefreezePackages)
                 )
+                .putBoolean(GuardContract.KEY_DAILY_KEEP_ALIVE, dailyKeepAlive)
                 .commit()
         }
     }

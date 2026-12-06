@@ -24,6 +24,8 @@ import io.kuryx.pulse.core.FlashOpResult
 import io.kuryx.pulse.core.ForegroundTracker
 import io.kuryx.pulse.core.HardwareProbe
 import io.kuryx.pulse.core.ImageInspection
+import io.kuryx.pulse.core.KeepAliveHelper
+import io.kuryx.pulse.core.KeepAliveStatus
 import io.kuryx.pulse.core.MonitorConfig
 import io.kuryx.pulse.core.OverlayConfig
 import io.kuryx.pulse.core.PartitionFlasher
@@ -111,6 +113,12 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedFreezePackages = MutableStateFlow<Set<String>>(emptySet())
     val selectedFreezePackages: StateFlow<Set<String>> = _selectedFreezePackages.asStateFlow()
 
+    private val _keepAliveStatus = MutableStateFlow(KeepAliveHelper.checkStatus(application))
+    val keepAliveStatus: StateFlow<KeepAliveStatus> = _keepAliveStatus.asStateFlow()
+
+    private val _keepAliveMessage = MutableStateFlow<String?>(null)
+    val keepAliveMessage: StateFlow<String?> = _keepAliveMessage.asStateFlow()
+
     private var pendingCsvContent: String? = null
     private var pendingExportBackup: BackupEntry? = null
 
@@ -181,9 +189,20 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     fun attachMonitorClient() {
         isClientAttached = true
+        refreshKeepAliveStatus()
         reloadTelemetryFromDisk()
         refreshBatterySnapshotIfIdle()
         bindExistingMonitorService()
+        viewModelScope.launch {
+            delay(320L)
+            if (!isClientAttached || serviceMessenger != null) return@launch
+            val cfg = withContext(Dispatchers.IO) { store.loadMonitorConfig() }
+            if (cfg.dailyEnabled) {
+                PulseXposedBridge.setDailyKeepAlive(cfg.keepAliveEnabled)
+                runCatching { MonitorService.reviveDailyMonitor(getApplication()) }
+                rebindMonitorClient()
+            }
+        }
     }
 
     fun detachMonitorClient() {
@@ -259,6 +278,32 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
                 usingUsageStats = tracker.hasUsageStatsPermission()
             )
         )
+        refreshKeepAliveStatus()
+    }
+
+    fun refreshKeepAliveStatus() {
+        _keepAliveStatus.value = KeepAliveHelper.checkStatus(getApplication())
+    }
+
+    fun hardenKeepAliveNow() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val (ok, msg) = KeepAliveHelper.hardenWithRoot(getApplication<Application>().packageName)
+            val cfg = monitorConfig.value
+            PulseXposedBridge.setDailyKeepAlive(cfg.dailyEnabled && cfg.keepAliveEnabled)
+            _keepAliveStatus.value = KeepAliveHelper.checkStatus(getApplication())
+            _keepAliveMessage.value = msg
+            if (ok) {
+                TelemetryHub.updateStealthStatus(
+                    TelemetryHub.stealthStatus.value.copy(
+                        usingUsageStats = tracker.hasUsageStatsPermission()
+                    )
+                )
+            }
+        }
+    }
+
+    fun clearKeepAliveMessage() {
+        _keepAliveMessage.value = null
     }
 
     fun probeOnce() {
@@ -284,8 +329,20 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         TelemetryHub.updateStealthStatus(
             TelemetryHub.stealthStatus.value.copy(dailyActive = enabled)
         )
+        PulseXposedBridge.setDailyKeepAlive(enabled && next.keepAliveEnabled)
 
         if (enabled) {
+            if (next.keepAliveEnabled) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    KeepAliveHelper.hardenWithRoot(getApplication<Application>().packageName)
+                    _keepAliveStatus.value = KeepAliveHelper.checkStatus(getApplication())
+                    TelemetryHub.updateStealthStatus(
+                        TelemetryHub.stealthStatus.value.copy(
+                            usingUsageStats = tracker.hasUsageStatsPermission()
+                        )
+                    )
+                }
+            }
             MonitorService.startDailyMonitor(getApplication())
             rebindMonitorClient()
         } else if (wasRunning) {
@@ -327,6 +384,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         val next = transform(monitorConfig.value)
         store.saveMonitorConfig(next)
         TelemetryHub.updateMonitorConfig(next)
+        PulseXposedBridge.setDailyKeepAlive(next.dailyEnabled && next.keepAliveEnabled)
         if (serviceMessenger != null) {
             MonitorService.reloadConfig(getApplication())
         }

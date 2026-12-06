@@ -54,7 +54,8 @@ class TelemetryStore(context: Context) {
                 MonitorConfig(
                     dailyEnabled = obj.optBoolean("dailyEnabled", false),
                     dailyIntervalMs = obj.optLong("dailyIntervalMs", 5000L).coerceIn(3000L, 15000L),
-                    startDailyOnBoot = obj.optBoolean("startDailyOnBoot", false),
+                    startDailyOnBoot = obj.optBoolean("startDailyOnBoot", true),
+                    keepAliveEnabled = obj.optBoolean("keepAliveEnabled", true),
                     showPowerInNotification = obj.optBoolean("showPowerInNotification", true),
                     notifIntervalMs = obj.optLong("notifIntervalMs", 10000L).coerceIn(5000L, 30000L),
                     autoResetAfterCharge = obj.optBoolean("autoResetAfterCharge", true),
@@ -71,7 +72,8 @@ class TelemetryStore(context: Context) {
         val migrated = MonitorConfig(
             dailyEnabled = false,
             dailyIntervalMs = 5000L,
-            startDailyOnBoot = false,
+            startDailyOnBoot = true,
+            keepAliveEnabled = true,
             showPowerInNotification = true,
             notifIntervalMs = 10000L,
             autoResetAfterCharge = true,
@@ -104,6 +106,7 @@ class TelemetryStore(context: Context) {
                 put("dailyEnabled", config.dailyEnabled)
                 put("dailyIntervalMs", config.dailyIntervalMs.coerceIn(3000L, 15000L))
                 put("startDailyOnBoot", config.startDailyOnBoot)
+                put("keepAliveEnabled", config.keepAliveEnabled)
                 put("showPowerInNotification", config.showPowerInNotification)
                 put("notifIntervalMs", config.notifIntervalMs.coerceIn(5000L, 30000L))
                 put("autoResetAfterCharge", config.autoResetAfterCharge)

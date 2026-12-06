@@ -34,10 +34,12 @@ import io.kuryx.pulse.core.ForegroundTracker
 import io.kuryx.pulse.core.FpsSourceType
 import io.kuryx.pulse.core.HardwareCapabilities
 import io.kuryx.pulse.core.HardwareProbe
+import io.kuryx.pulse.core.KeepAliveHelper
 import io.kuryx.pulse.core.MonitorConfig
 import io.kuryx.pulse.core.RootPipe
 import io.kuryx.pulse.core.TelemetrySample
 import io.kuryx.pulse.core.TelemetryStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -67,6 +69,7 @@ class MonitorService : Service() {
         const val ACTION_RELOAD_CONFIG = "io.kuryx.pulse.ACTION_RELOAD_CONFIG"
         const val ACTION_CLEAR_DAILY_STATS = "io.kuryx.pulse.ACTION_CLEAR_DAILY_STATS"
         const val ACTION_ARCHIVE_DAILY_STATS = "io.kuryx.pulse.ACTION_ARCHIVE_DAILY_STATS"
+        const val ACTION_REVIVE_DAILY = "io.kuryx.pulse.ACTION_REVIVE_DAILY"
         const val EXTRA_DURATION_SEC = "duration_sec"
 
         private const val CHANNEL_ID = "pulse_monitor_channel"
@@ -136,6 +139,13 @@ class MonitorService : Service() {
             }
             context.startService(intent)
         }
+
+        fun reviveDailyMonitor(context: Context) {
+            val intent = Intent(context, MonitorService::class.java).apply {
+                action = ACTION_REVIVE_DAILY
+            }
+            context.startForegroundService(intent)
+        }
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -187,6 +197,10 @@ class MonitorService : Service() {
     private var lastFlushElapsedMs = 0L
     private var lastNotifElapsedMs = 0L
     private var lastNotifKey = ""
+    private var isForegroundPromoted = false
+
+    @Volatile
+    private var rootHardenedOnce = false
 
     private var standbyAnchorElapsedMs = 0L
     private var standbyAnchorChargeUah = -1L
@@ -321,13 +335,18 @@ class MonitorService : Service() {
     override fun onBind(intent: Intent?): IBinder = serviceMessenger.binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        promoteForeground(buildNotification("Pulse 功耗监测", "正在就绪..."))
+        if (!isForegroundPromoted) {
+            promoteForeground(buildNotification("Pulse 功耗监测", "正在就绪..."))
+        }
 
         if (intent == null) {
             monitorConfig = store.loadMonitorConfig()
             dailyEnabled = monitorConfig.dailyEnabled
             gameOverlayActive = false
             maybeAutoArchiveAfterCharge()
+            if (dailyEnabled && monitorConfig.keepAliveEnabled) {
+                ensureRootKeepAliveOnce()
+            }
             reconcileLoops()
             return if (dailyEnabled) START_STICKY else START_NOT_STICKY
         }
@@ -338,6 +357,33 @@ class MonitorService : Service() {
                 dailyEnabled = true
                 val cfgSnapshot = monitorConfig
                 enqueueDiskTask { store.saveMonitorConfig(cfgSnapshot) }
+                if (monitorConfig.keepAliveEnabled) {
+                    ensureRootKeepAliveOnce()
+                }
+                if (!maybeAutoArchiveAfterCharge() && dailySummary.trackingSinceMs == 0L) {
+                    val pct = batterySensor.currentBatteryPercent()
+                    val nowMs = System.currentTimeMillis()
+                    dailySummary = dailySummary.copy(
+                        trackingSinceMs = nowMs,
+                        lastUnplugMs = if (!isCharging) nowMs else 0L,
+                        lastUnplugPercent = if (!isCharging) pct else 0,
+                        startBatteryPercent = pct,
+                        endBatteryPercent = pct
+                    )
+                    summaryDirty = true
+                }
+                reconcileLoops()
+            }
+            ACTION_REVIVE_DAILY -> {
+                monitorConfig = store.loadMonitorConfig()
+                dailyEnabled = monitorConfig.dailyEnabled
+                if (!dailyEnabled && !gameOverlayActive) {
+                    reconcileLoops()
+                    return START_NOT_STICKY
+                }
+                if (monitorConfig.keepAliveEnabled) {
+                    ensureRootKeepAliveOnce()
+                }
                 if (!maybeAutoArchiveAfterCharge() && dailySummary.trackingSinceMs == 0L) {
                     val pct = batterySensor.currentBatteryPercent()
                     val nowMs = System.currentTimeMillis()
@@ -613,6 +659,7 @@ class MonitorService : Service() {
             hudView.hide()
             flushDirtyData(force = true)
             broadcastSnapshotToClients()
+            isForegroundPromoted = false
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
@@ -666,42 +713,48 @@ class MonitorService : Service() {
             var prevElapsedMs = 0L
             while (isActive && dailyEnabled && !gameOverlayActive && isScreenOn && !isCharging) {
                 val intervalMs = monitorConfig.dailyIntervalMs.coerceIn(3000L, 15000L)
-                val nowElapsedMs = SystemClock.elapsedRealtime()
-                val nowMs = System.currentTimeMillis()
-                val dtSec = if (prevElapsedMs > 0L) {
-                    ((nowElapsedMs - prevElapsedMs) / 1000.0).coerceIn(0.5, 25.0)
-                } else {
-                    0.0
-                }
-                prevElapsedMs = nowElapsedMs
+                try {
+                    val nowElapsedMs = SystemClock.elapsedRealtime()
+                    val nowMs = System.currentTimeMillis()
+                    val dtSec = if (prevElapsedMs > 0L) {
+                        ((nowElapsedMs - prevElapsedMs) / 1000.0).coerceIn(0.5, 25.0)
+                    } else {
+                        0.0
+                    }
+                    prevElapsedMs = nowElapsedMs
 
-                val fgPkg = if (tracker.hasUsageStatsPermission()) {
-                    tracker.resolveForegroundFromUsageStats().orEmpty()
-                } else {
-                    ""
-                }
-                val fgLabel = if (fgPkg.isNotEmpty()) tracker.resolveAppLabel(fgPkg) else "桌面 / 系统"
-                val sample = batterySensor.readSample(
-                    calibration = monitorConfig.calibration,
-                    foregroundPkg = fgPkg,
-                    foregroundLabel = fgLabel,
-                    nowMs = nowMs
-                )
-                latestSample = sample
+                    val fgPkg = if (tracker.hasUsageStatsPermission()) {
+                        tracker.resolveForegroundFromUsageStats().orEmpty()
+                    } else {
+                        ""
+                    }
+                    val fgLabel = if (fgPkg.isNotEmpty()) tracker.resolveAppLabel(fgPkg) else "桌面 / 系统"
+                    val sample = batterySensor.readSample(
+                        calibration = monitorConfig.calibration,
+                        foregroundPkg = fgPkg,
+                        foregroundLabel = fgLabel,
+                        nowMs = nowMs
+                    )
+                    latestSample = sample
 
-                if (dtSec > 0.0) {
-                    accumulateDailyAndAppPower(sample, dtSec, countScreenOn = true)
-                }
+                    if (dtSec > 0.0) {
+                        accumulateDailyAndAppPower(sample, dtSec, countScreenOn = true)
+                    }
 
-                if (clients.isNotEmpty()) {
-                    broadcastSnapshotToClients()
-                }
+                    if (clients.isNotEmpty()) {
+                        broadcastSnapshotToClients()
+                    }
 
-                if (monitorConfig.showPowerInNotification && isScreenOn) {
-                    refreshModeNotification(force = false)
-                }
+                    if (monitorConfig.showPowerInNotification && isScreenOn) {
+                        refreshModeNotification(force = false)
+                    }
 
-                flushDirtyData(force = false)
+                    flushDirtyData(force = false)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Keep daily monitoring loop alive on transient IPC or sensor exceptions.
+                }
                 delay(intervalMs)
             }
         }
@@ -730,67 +783,73 @@ class MonitorService : Service() {
 
             while (isActive && gameOverlayActive && (isScreenOn || recActive)) {
                 val intervalMs = monitorConfig.gameIntervalMs.coerceIn(500L, 2000L)
-                val nowElapsedMs = SystemClock.elapsedRealtime()
-                val dtSec = if (tickCount == 0) {
-                    0.0
-                } else {
-                    ((nowElapsedMs - prevElapsedMs) / 1000.0).coerceIn(0.2, 5.0)
-                }
-                prevElapsedMs = nowElapsedMs
-                tickCount++
-
-                val nowMs = System.currentTimeMillis()
-                val hasUsage = tracker.hasUsageStatsPermission()
-                val needFocusFallback = shell != null && !hasUsage && (tickCount % 2 == 1)
-
-                val activeShell = shell
-                val sample = if (activeShell != null) {
-                    val lines = withContext(Dispatchers.IO) {
-                        activeShell.readSample(needFocusFallback)
-                    }
-                    if (lines.isEmpty()) {
-                        closeSamplingShellAsync()
-                        shell = null
-                        prevCpuStat = null
-                        readFallbackBatterySample(nowMs)
+                try {
+                    val nowElapsedMs = SystemClock.elapsedRealtime()
+                    val dtSec = if (tickCount == 0) {
+                        0.0
                     } else {
-                        val parsed = parseRootSample(
-                            lines = lines,
-                            caps = caps,
-                            hasUsage = hasUsage,
-                            dtSec = dtSec.coerceAtLeast(0.5),
-                            nowMs = nowMs,
-                            prevCpuStat = prevCpuStat
-                        )
-                        prevCpuStat = parsed.cpuStat
-                        parsed.sample
+                        ((nowElapsedMs - prevElapsedMs) / 1000.0).coerceIn(0.2, 5.0)
                     }
-                } else {
-                    readFallbackBatterySample(nowMs)
+                    prevElapsedMs = nowElapsedMs
+                    tickCount++
+
+                    val nowMs = System.currentTimeMillis()
+                    val hasUsage = tracker.hasUsageStatsPermission()
+                    val needFocusFallback = shell != null && !hasUsage && (tickCount % 2 == 1)
+
+                    val activeShell = shell
+                    val sample = if (activeShell != null) {
+                        val lines = withContext(Dispatchers.IO) {
+                            activeShell.readSample(needFocusFallback)
+                        }
+                        if (lines.isEmpty()) {
+                            closeSamplingShellAsync()
+                            shell = null
+                            prevCpuStat = null
+                            readFallbackBatterySample(nowMs)
+                        } else {
+                            val parsed = parseRootSample(
+                                lines = lines,
+                                caps = caps,
+                                hasUsage = hasUsage,
+                                dtSec = dtSec.coerceAtLeast(0.5),
+                                nowMs = nowMs,
+                                prevCpuStat = prevCpuStat
+                            )
+                            prevCpuStat = parsed.cpuStat
+                            parsed.sample
+                        }
+                    } else {
+                        readFallbackBatterySample(nowMs)
+                    }
+
+                    latestSample = sample
+
+                    if (dailyEnabled && dtSec > 0.0) {
+                        accumulateDailyAndAppPower(sample, dtSec, countScreenOn = isScreenOn)
+                    }
+
+                    val recState = recordTick(sample, nowMs)
+                    hudView.updateSample(sample, recState)
+
+                    if (clients.isNotEmpty()) {
+                        broadcastSnapshotToClients()
+                    }
+
+                    if (recState.isRecording &&
+                        recState.plannedDurationSec > 0 &&
+                        recState.elapsedSec >= recState.plannedDurationSec
+                    ) {
+                        finalizeRecording()
+                    }
+
+                    refreshModeNotification(force = false)
+                    flushDirtyData(force = false)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Keep game monitoring loop alive on transient exceptions.
                 }
-
-                latestSample = sample
-
-                if (dailyEnabled && dtSec > 0.0) {
-                    accumulateDailyAndAppPower(sample, dtSec, countScreenOn = isScreenOn)
-                }
-
-                val recState = recordTick(sample, nowMs)
-                hudView.updateSample(sample, recState)
-
-                if (clients.isNotEmpty()) {
-                    broadcastSnapshotToClients()
-                }
-
-                if (recState.isRecording &&
-                    recState.plannedDurationSec > 0 &&
-                    recState.elapsedSec >= recState.plannedDurationSec
-                ) {
-                    finalizeRecording()
-                }
-
-                refreshModeNotification(force = false)
-                flushDirtyData(force = false)
                 delay(intervalMs)
             }
         }
@@ -1619,7 +1678,7 @@ class MonitorService : Service() {
             dailyEnabled -> {
                 modeKey = "daily_silent"
                 title = "日用功耗静默记录中"
-                body = "独立低占用通道 · 零 Root · 息屏零唤醒"
+                body = "后台记录亮屏与待机功耗"
             }
             else -> {
                 modeKey = "stopped"
@@ -1636,7 +1695,23 @@ class MonitorService : Service() {
         manager.notify(NOTIFICATION_ID, buildNotification(title, body))
     }
 
+    private fun ensureRootKeepAliveOnce() {
+        if (rootHardenedOnce) return
+        rootHardenedOnce = true
+        serviceScope.launch(Dispatchers.IO) {
+            KeepAliveHelper.hardenWithRoot(packageName)
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (dailyEnabled) {
+            flushDirtyData(force = true)
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        isForegroundPromoted = false
         runCatching { unregisterReceiver(systemReceiver) }
         finalizeRecording()
         settleStandbyAnchorIfActive()
@@ -1665,6 +1740,8 @@ class MonitorService : Service() {
     }
 
     private fun promoteForeground(notification: Notification) {
+        isForegroundPromoted = true
+        lastNotifKey = ""
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
@@ -1713,10 +1790,12 @@ class MonitorService : Service() {
             )
             builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "关闭悬浮窗", stopGameIntent)
         } else if (dailyEnabled) {
-            val stopDailyIntent = PendingIntent.getService(
+            val stopDailyIntent = PendingIntent.getBroadcast(
                 this,
                 3,
-                Intent(this, MonitorService::class.java).apply { action = ACTION_STOP_DAILY },
+                Intent(this, DailyActionReceiver::class.java).apply {
+                    action = DailyActionReceiver.ACTION_STOP_DAILY_FROM_NOTIF
+                },
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
             builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止日用监测", stopDailyIntent)

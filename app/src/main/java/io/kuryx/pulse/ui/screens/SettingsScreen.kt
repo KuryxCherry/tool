@@ -2,6 +2,8 @@
 
 package io.kuryx.pulse.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -14,11 +16,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
-import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -30,10 +33,14 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -59,6 +66,9 @@ fun SettingsScreen(
     val guardConfig by viewModel.guardConfig.collectAsStateWithLifecycle()
     val guardBusy by viewModel.guardBusy.collectAsStateWithLifecycle()
     val guardMessage by viewModel.guardMessage.collectAsStateWithLifecycle()
+    val keepAliveStatus by viewModel.keepAliveStatus.collectAsStateWithLifecycle()
+    val keepAliveMessage by viewModel.keepAliveMessage.collectAsStateWithLifecycle()
+    var showMechanismInfo by rememberSaveable { mutableStateOf(false) }
 
     val toggleColors = ToggleButtonDefaults.colors(
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -162,63 +172,6 @@ fun SettingsScreen(
                             onCheckedChange = { viewModel.setAutoRefreezeEnabled(it) }
                         )
                     }
-                }
-            }
-        }
-
-        item {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = MaterialTheme.shapes.extraLarge,
-                color = MaterialTheme.colorScheme.primaryContainer
-            ) {
-                Column(
-                    modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Security,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                        Text(
-                            text = "低占用与环境隐蔽自检",
-                            style = MaterialTheme.typography.titleLargeEmphasized,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                    }
-                    StealthItemRow(
-                        label = "独立轻量监测进程 (:monitor)",
-                        detail = "日用采样与游戏悬浮窗运行于独立 :monitor 进程，不加载 Compose 界面、图标缓存与 LSPosed 桥接"
-                    )
-                    StealthItemRow(
-                        label = "日用零 Root · 息屏零唤醒",
-                        detail = "日用监测纯走系统 BatteryManager 与息屏硬件库仑计差值，零 su 进程、零 dumpsys"
-                    )
-                    StealthItemRow(
-                        label = "游戏按需 Root 通道",
-                        detail = if (stealth.rootWorkerRunning) {
-                            "当前游戏悬浮窗活跃，占用单条按需 su 管道；关闭悬浮窗即刻释放"
-                        } else {
-                            "未开启游戏悬浮窗时零 su 驻留"
-                        }
-                    )
-                    StealthItemRow(
-                        label = "单域 LSPosed 注入",
-                        detail = "仅声明 system 作用域，不向任何三方或敏感应用进程注入代码"
-                    )
-                    StealthItemRow(
-                        label = "无外部载荷与监听端口",
-                        detail = "未向 /data/local/tmp 释放二进制，零 Socket 监听、零 AccessibilityService"
-                    )
-                    StealthItemRow(
-                        label = "帧率与前台识别通道",
-                        detail = "${stealth.fpsSourceLabel} · ${if (stealth.usingUsageStats) "使用情况访问（免 Root）" else "仅整机统计（建议授使用情况访问）"}"
-                    )
                 }
             }
         }
@@ -350,7 +303,7 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("开机自动恢复日用监测", style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                text = "仅在日用监测已开启时，开机完成后自动拉起轻量统计",
+                                text = "开启日用监测时，重启或应用更新后自动恢复后台监测",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -361,6 +314,67 @@ fun SettingsScreen(
                                 viewModel.updateMonitorConfig { it.copy(startDailyOnBoot = checked) }
                             }
                         )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Root + LSPosed 进程保活加固", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = "自动加入 Doze 与后台白名单，并在监测进程被系统清理后由 system_server 自动拉起",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = monitorConfig.keepAliveEnabled,
+                            onCheckedChange = { checked ->
+                                viewModel.updateMonitorConfig { it.copy(keepAliveEnabled = checked) }
+                            }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            val wlText = if (keepAliveStatus.ignoringBatteryOpt) "已加入" else "未加入"
+                            val lsText = if (xposedStatus.active && xposedStatus.hasSystemScope) {
+                                "已就绪"
+                            } else {
+                                "未连接"
+                            }
+                            Text(
+                                text = "电池优化白名单: $wlText · LSPosed 守护: $lsText",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (keepAliveMessage != null) {
+                                Text(
+                                    text = keepAliveMessage.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        FilledTonalButton(onClick = { viewModel.hardenKeepAliveNow() }) {
+                            Icon(Icons.Rounded.Shield, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("立即加固保活")
+                        }
+                    }
+                    if (keepAliveMessage != null) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            TextButton(onClick = { viewModel.clearKeepAliveMessage() }) {
+                                Text("知道了")
+                            }
+                        }
                     }
                 }
             }
@@ -386,7 +400,7 @@ fun SettingsScreen(
                     )
                     PermissionRow(
                         title = "应用使用情况访问",
-                        subtitle = "授予后日用监测可按前台软件统计耗电且零 Root 轮询",
+                        subtitle = "授予后日用监测可按前台软件统计耗电",
                         granted = hasUsagePermission,
                         onGrant = onRequestUsagePermission
                     )
@@ -577,35 +591,83 @@ fun SettingsScreen(
                 }
             }
         }
+
+        item {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showMechanismInfo = !showMechanismInfo },
+                shape = MaterialTheme.shapes.extraLarge,
+                color = MaterialTheme.colorScheme.surfaceContainerLow
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "运行机制与环境信息",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Icon(
+                            imageVector = if (showMechanismInfo) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = "展开详情",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    AnimatedVisibility(visible = showMechanismInfo) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            StealthItemRow(
+                                label = "独立监测进程 (:monitor)",
+                                detail = "采样服务与悬浮窗运行于 :monitor 进程，与界面隔离以降低内存常驻"
+                            )
+                            StealthItemRow(
+                                label = "日用采集路径",
+                                detail = "亮屏走系统 BatteryManager 采样，息屏改用硬件库仑计差值且不唤醒 CPU"
+                            )
+                            StealthItemRow(
+                                label = "游戏按需 Root 通道",
+                                detail = if (stealth.rootWorkerRunning) {
+                                    "当前游戏悬浮窗活跃，占用单条按需 su 管道；关闭悬浮窗即释放"
+                                } else {
+                                    "未开启游戏悬浮窗时无 su 常驻进程"
+                                }
+                            )
+                            StealthItemRow(
+                                label = "单域 LSPosed 注入",
+                                detail = "仅作用域勾选 system 框架，不向三方应用注入代码"
+                            )
+                            StealthItemRow(
+                                label = "帧率与前台来源",
+                                detail = "${stealth.fpsSourceLabel} · ${if (stealth.usingUsageStats) "使用情况访问" else "整机统计（建议授使用情况访问）"}"
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
 @Composable
 private fun StealthItemRow(label: String, detail: String) {
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.Top
-    ) {
-        Icon(
-            imageVector = Icons.Rounded.CheckCircle,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onPrimaryContainer,
-            modifier = Modifier
-                .padding(top = 2.dp)
-                .size(16.dp)
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurface
         )
-        Column {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLargeEmphasized,
-                color = MaterialTheme.colorScheme.onPrimaryContainer
-            )
-            Text(
-                text = detail,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
-            )
-        }
+        Text(
+            text = detail,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

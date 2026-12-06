@@ -17,6 +17,8 @@ object GuardContract {
     const val KEY_AUTO_REFREEZE_ENABLED = "auto_refreeze_enabled"
     const val KEY_AUTO_REFREEZE_PACKAGES = "auto_refreeze_packages"
 
+    const val KEY_DAILY_KEEP_ALIVE = "daily_keep_alive"
+
     const val KEY_CMD_SEQ = "freeze_cmd_seq"
     const val KEY_CMD_ACTION = "freeze_cmd_action"
     const val KEY_CMD_PACKAGES = "freeze_cmd_packages"
