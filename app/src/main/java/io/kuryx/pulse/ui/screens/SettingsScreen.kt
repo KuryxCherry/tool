@@ -239,7 +239,7 @@ fun SettingsScreen(
                         text = "日用亮屏采样周期",
                         style = MaterialTheme.typography.labelLarge
                     )
-                    val dailyIntervals = listOf(3000L to "3s", 5000L to "5s", 10000L to "10s")
+                    val dailyIntervals = listOf(3000L to "3s", 5000L to "5s", 10000L to "10s", 15000L to "15s")
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)
@@ -259,7 +259,7 @@ fun SettingsScreen(
                                 colors = toggleColors,
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text(label)
+                                Text(label, maxLines = 1)
                             }
                         }
                     }
@@ -270,9 +270,9 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("通知栏显示实时功耗", style = MaterialTheme.typography.bodyMedium)
+                            Text("通知栏显示当前与平均功耗", style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                text = "默认关闭，保持静默通知以避免周期刷新唤醒 SystemUI",
+                                text = "复用采样结果按间隔节流刷新，息屏后自动停止刷新以降低唤醒",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -281,6 +281,63 @@ fun SettingsScreen(
                             checked = monitorConfig.showPowerInNotification,
                             onCheckedChange = { checked ->
                                 viewModel.updateMonitorConfig { it.copy(showPowerInNotification = checked) }
+                            }
+                        )
+                    }
+
+                    if (monitorConfig.showPowerInNotification) {
+                        Text(
+                            text = "通知栏刷新间隔",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        val notifIntervals = listOf(5000L to "5s", 10000L to "10s", 15000L to "15s", 30000L to "30s")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)
+                        ) {
+                            notifIntervals.forEachIndexed { idx, (ms, label) ->
+                                val shapes = when (idx) {
+                                    0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                                    notifIntervals.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                                    else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                                }
+                                ToggleButton(
+                                    checked = monitorConfig.notifIntervalMs == ms,
+                                    onCheckedChange = {
+                                        viewModel.updateMonitorConfig { cfg -> cfg.copy(notifIntervalMs = ms) }
+                                    },
+                                    shapes = shapes,
+                                    colors = toggleColors,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(label, maxLines = 1)
+                                }
+                            }
+                        }
+                        Text(
+                            text = "实际刷新周期不快于亮屏采样周期，内容未变化时不重复推送",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("充电后自动归档并重置日用记录", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = "插电并拔掉电源后自动将上一轮记录存入历史列表，并开始新一轮统计",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = monitorConfig.autoResetAfterCharge,
+                            onCheckedChange = { checked ->
+                                viewModel.updateMonitorConfig { it.copy(autoResetAfterCharge = checked) }
                             }
                         )
                     }

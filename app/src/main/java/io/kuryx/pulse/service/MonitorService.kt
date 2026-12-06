@@ -27,6 +27,8 @@ import io.kuryx.pulse.core.AppPowerStat
 import io.kuryx.pulse.core.BatterySensor
 import io.kuryx.pulse.core.BenchmarkSample
 import io.kuryx.pulse.core.BenchmarkSession
+import io.kuryx.pulse.core.ClusterBenchmarkSummary
+import io.kuryx.pulse.core.DailyHistoryRecord
 import io.kuryx.pulse.core.DailyPowerSummary
 import io.kuryx.pulse.core.ForegroundTracker
 import io.kuryx.pulse.core.FpsSourceType
@@ -47,7 +49,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.ceil
+import kotlin.math.sqrt
 
 class MonitorService : Service() {
 
@@ -61,12 +66,12 @@ class MonitorService : Service() {
         const val ACTION_STOP_RECORDING = "io.kuryx.pulse.ACTION_STOP_RECORDING"
         const val ACTION_RELOAD_CONFIG = "io.kuryx.pulse.ACTION_RELOAD_CONFIG"
         const val ACTION_CLEAR_DAILY_STATS = "io.kuryx.pulse.ACTION_CLEAR_DAILY_STATS"
+        const val ACTION_ARCHIVE_DAILY_STATS = "io.kuryx.pulse.ACTION_ARCHIVE_DAILY_STATS"
         const val EXTRA_DURATION_SEC = "duration_sec"
 
         private const val CHANNEL_ID = "pulse_monitor_channel"
         private const val NOTIFICATION_ID = 1001
         private const val FLUSH_INTERVAL_MS = 120_000L
-        private const val NOTIF_REFRESH_INTERVAL_MS = 30_000L
 
         fun startDailyMonitor(context: Context) {
             val intent = Intent(context, MonitorService::class.java).apply {
@@ -124,9 +129,17 @@ class MonitorService : Service() {
             }
             context.startService(intent)
         }
+
+        fun archiveDailyStats(context: Context) {
+            val intent = Intent(context, MonitorService::class.java).apply {
+                action = ACTION_ARCHIVE_DAILY_STATS
+            }
+            context.startService(intent)
+        }
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val diskExecutor = Executors.newSingleThreadExecutor()
 
     private lateinit var store: TelemetryStore
     private lateinit var tracker: ForegroundTracker
@@ -173,6 +186,7 @@ class MonitorService : Service() {
     private var summaryDirty = false
     private var lastFlushElapsedMs = 0L
     private var lastNotifElapsedMs = 0L
+    private var lastNotifKey = ""
 
     private var standbyAnchorElapsedMs = 0L
     private var standbyAnchorChargeUah = -1L
@@ -182,8 +196,10 @@ class MonitorService : Service() {
     private var recActive = false
     private var recStartMs = 0L
     private var recPlannedSec = 0
+    private var recIntervalMs = 1000L
     private var recTargetPkg = ""
     private var recTargetLabel = ""
+    private var recEnvSnapshot = ""
     private val recSamples = ArrayList<BenchmarkSample>()
     private var currentRecordingState = ActiveRecordingState()
 
@@ -205,20 +221,46 @@ class MonitorService : Service() {
                 }
                 Intent.ACTION_BATTERY_CHANGED -> {
                     val prevCharging = isCharging
+                    val prevPct = batterySensor.currentBatteryPercent()
                     batterySensor.updateFromBatteryIntent(intent)
                     val nowCharging = batterySensor.isCurrentlyCharging()
+                    val nowPct = batterySensor.currentBatteryPercent()
                     isCharging = nowCharging
                     if (prevCharging != nowCharging) {
                         handleChargingTransition(nowCharging)
+                    } else if (dailyEnabled && nowCharging) {
+                        if (monitorConfig.autoResetAfterCharge &&
+                            dailySummary.chargingDetectedAtMs == 0L &&
+                            hasArchivableDailyData()
+                        ) {
+                            val pct = batterySensor.currentBatteryPercent()
+                            dailySummary = dailySummary.copy(
+                                chargingDetectedAtMs = System.currentTimeMillis(),
+                                chargingStartPercent = pct,
+                                endBatteryPercent = if (dailySummary.endBatteryPercent > 0) {
+                                    dailySummary.endBatteryPercent
+                                } else {
+                                    pct
+                                }
+                            )
+                            summaryDirty = true
+                        }
+                        if (isScreenOn && prevPct != nowPct) {
+                            refreshModeNotification(force = false)
+                        }
                     }
                 }
                 Intent.ACTION_POWER_CONNECTED -> {
-                    isCharging = true
-                    handleChargingTransition(true)
+                    if (!isCharging) {
+                        isCharging = true
+                        handleChargingTransition(true)
+                    }
                 }
                 Intent.ACTION_POWER_DISCONNECTED -> {
-                    isCharging = false
-                    handleChargingTransition(false)
+                    if (isCharging) {
+                        isCharging = false
+                        handleChargingTransition(false)
+                    }
                 }
             }
         }
@@ -240,6 +282,8 @@ class MonitorService : Service() {
         appStatsMap.putAll(store.loadAppStats())
         dailySummary = store.loadDailySummary()
 
+        maybeAutoArchiveAfterCharge()
+
         hudView = FloatingHudView(
             context = this,
             onTapToggleRecord = {
@@ -255,7 +299,7 @@ class MonitorService : Service() {
             onConfigChanged = { updatedOverlay ->
                 monitorConfig = monitorConfig.copy(overlayConfig = updatedOverlay)
                 val cfgSnapshot = monitorConfig
-                serviceScope.launch(Dispatchers.IO) {
+                enqueueDiskTask {
                     store.saveMonitorConfig(cfgSnapshot)
                 }
                 notifyClientsSimple(MonitorIpc.MSG_CONFIG_UPDATED)
@@ -283,6 +327,7 @@ class MonitorService : Service() {
             monitorConfig = store.loadMonitorConfig()
             dailyEnabled = monitorConfig.dailyEnabled
             gameOverlayActive = false
+            maybeAutoArchiveAfterCharge()
             reconcileLoops()
             return if (dailyEnabled) START_STICKY else START_NOT_STICKY
         }
@@ -291,12 +336,17 @@ class MonitorService : Service() {
             ACTION_START_DAILY -> {
                 monitorConfig = store.loadMonitorConfig().copy(dailyEnabled = true)
                 dailyEnabled = true
-                serviceScope.launch(Dispatchers.IO) { store.saveMonitorConfig(monitorConfig) }
-                if (dailySummary.trackingSinceMs == 0L) {
+                val cfgSnapshot = monitorConfig
+                enqueueDiskTask { store.saveMonitorConfig(cfgSnapshot) }
+                if (!maybeAutoArchiveAfterCharge() && dailySummary.trackingSinceMs == 0L) {
+                    val pct = batterySensor.currentBatteryPercent()
+                    val nowMs = System.currentTimeMillis()
                     dailySummary = dailySummary.copy(
-                        trackingSinceMs = System.currentTimeMillis(),
-                        lastUnplugMs = if (!isCharging) System.currentTimeMillis() else 0L,
-                        lastUnplugPercent = if (!isCharging) batterySensor.currentBatteryPercent() else 0
+                        trackingSinceMs = nowMs,
+                        lastUnplugMs = if (!isCharging) nowMs else 0L,
+                        lastUnplugPercent = if (!isCharging) pct else 0,
+                        startBatteryPercent = pct,
+                        endBatteryPercent = pct
                     )
                     summaryDirty = true
                 }
@@ -306,7 +356,8 @@ class MonitorService : Service() {
                 settleStandbyAnchorIfActive()
                 monitorConfig = store.loadMonitorConfig().copy(dailyEnabled = false)
                 dailyEnabled = false
-                store.saveMonitorConfig(monitorConfig)
+                val cfgSnapshot = monitorConfig
+                enqueueDiskTask { store.saveMonitorConfig(cfgSnapshot) }
                 reconcileLoops()
             }
             ACTION_START_GAME_HUD -> {
@@ -347,28 +398,10 @@ class MonitorService : Service() {
                 reconcileLoops()
             }
             ACTION_CLEAR_DAILY_STATS -> {
-                appStatsMap.clear()
-                standbyAnchorElapsedMs = 0L
-                standbyAnchorChargeUah = -1L
-                val nowMs = System.currentTimeMillis()
-                dailySummary = DailyPowerSummary(
-                    trackingSinceMs = if (dailyEnabled) nowMs else 0L,
-                    lastUnplugMs = if (dailyEnabled && !isCharging) nowMs else 0L,
-                    lastUnplugPercent = if (dailyEnabled && !isCharging) batterySensor.currentBatteryPercent() else 0
-                )
-                appStatsDirty = false
-                summaryDirty = false
-                serviceScope.launch(Dispatchers.IO) {
-                    store.clearAppStats()
-                    store.saveDailySummary(dailySummary)
-                    withContext(Dispatchers.Main.immediate) {
-                        notifyClientsSimple(MonitorIpc.MSG_DATA_UPDATED)
-                        broadcastSnapshotToClients()
-                    }
-                }
-                if (dailyEnabled && !isScreenOn && !isCharging) {
-                    startStandbyAnchorIfNeeded()
-                }
+                resetCurrentDailyCycle()
+            }
+            ACTION_ARCHIVE_DAILY_STATS -> {
+                archiveAndResetDailyCycle("手动归档")
                 if (!dailyEnabled && !gameOverlayActive) {
                     reconcileLoops()
                 }
@@ -389,18 +422,180 @@ class MonitorService : Service() {
         reconcileLoops()
     }
 
+    private fun hasArchivableDailyData(
+        summary: DailyPowerSummary = dailySummary,
+        statsCount: Int = appStatsMap.size
+    ): Boolean {
+        return summary.screenOnSeconds >= 5.0 ||
+            summary.screenOffSeconds >= 10.0 ||
+            summary.totalEnergyMwh >= 0.5 ||
+            statsCount > 0
+    }
+
+    private fun maybeAutoArchiveAfterCharge(): Boolean {
+        val chgAt = dailySummary.chargingDetectedAtMs
+        if (chgAt <= 0L) return false
+        if (!monitorConfig.autoResetAfterCharge) {
+            dailySummary = dailySummary.copy(chargingDetectedAtMs = 0L, chargingStartPercent = 0)
+            summaryDirty = true
+            return false
+        }
+        if (!dailyEnabled || isCharging) return false
+
+        val chargedMs = System.currentTimeMillis() - chgAt
+        val curPct = batterySensor.currentBatteryPercent()
+        val gainedPct = curPct - dailySummary.chargingStartPercent
+        return if ((chargedMs >= 5_000L || gainedPct >= 1 || curPct >= 95) && hasArchivableDailyData()) {
+            archiveAndResetDailyCycle("充电自动归档")
+            true
+        } else {
+            dailySummary = dailySummary.copy(chargingDetectedAtMs = 0L, chargingStartPercent = 0)
+            summaryDirty = true
+            false
+        }
+    }
+
+    private fun resetCurrentDailyCycle() {
+        appStatsMap.clear()
+        standbyAnchorElapsedMs = 0L
+        standbyAnchorChargeUah = -1L
+        val nowMs = System.currentTimeMillis()
+        val curPct = batterySensor.currentBatteryPercent()
+        dailySummary = DailyPowerSummary(
+            trackingSinceMs = if (dailyEnabled) nowMs else 0L,
+            lastUnplugMs = if (dailyEnabled && !isCharging) nowMs else 0L,
+            lastUnplugPercent = if (dailyEnabled && !isCharging) curPct else 0,
+            startBatteryPercent = if (dailyEnabled) curPct else 0,
+            endBatteryPercent = if (dailyEnabled) curPct else 0
+        )
+        appStatsDirty = false
+        summaryDirty = false
+        val summarySnapshot = dailySummary
+        enqueueDiskTask {
+            store.clearAppStats()
+            store.saveDailySummary(summarySnapshot)
+            serviceHandler.post {
+                notifyClientsSimple(MonitorIpc.MSG_DATA_UPDATED)
+                broadcastSnapshotToClients()
+            }
+        }
+        if (dailyEnabled && !isScreenOn && !isCharging) {
+            startStandbyAnchorIfNeeded()
+        }
+        if (!dailyEnabled && !gameOverlayActive) {
+            reconcileLoops()
+        } else {
+            refreshModeNotification(force = true)
+        }
+    }
+
+    private fun archiveAndResetDailyCycle(triggerReason: String) {
+        settleStandbyAnchorIfActive()
+        val nowMs = System.currentTimeMillis()
+        val curPct = batterySensor.currentBatteryPercent()
+        val prevSummary = dailySummary
+        val prevStats = appStatsMap.values.sortedByDescending { it.energyMwh }
+        val shouldArchive = hasArchivableDailyData(prevSummary, prevStats.size)
+
+        appStatsMap.clear()
+        standbyAnchorElapsedMs = 0L
+        standbyAnchorChargeUah = -1L
+        dailySummary = DailyPowerSummary(
+            trackingSinceMs = if (dailyEnabled) nowMs else 0L,
+            lastUnplugMs = if (dailyEnabled && !isCharging) nowMs else 0L,
+            lastUnplugPercent = if (dailyEnabled && !isCharging) curPct else 0,
+            startBatteryPercent = if (dailyEnabled) curPct else 0,
+            endBatteryPercent = if (dailyEnabled) curPct else 0
+        )
+        appStatsDirty = false
+        summaryDirty = false
+        val freshSummary = dailySummary
+
+        enqueueDiskTask {
+            if (shouldArchive) {
+                val startAt = when {
+                    prevSummary.trackingSinceMs > 0L -> prevSummary.trackingSinceMs
+                    prevSummary.lastUnplugMs > 0L -> prevSummary.lastUnplugMs
+                    else -> nowMs
+                }
+                val endAt = if (prevSummary.chargingDetectedAtMs > 0L) prevSummary.chargingDetectedAtMs else nowMs
+                val startPct = when {
+                    prevSummary.startBatteryPercent > 0 -> prevSummary.startBatteryPercent
+                    prevSummary.lastUnplugPercent > 0 -> prevSummary.lastUnplugPercent
+                    else -> curPct
+                }
+                val endPct = when {
+                    prevSummary.endBatteryPercent > 0 -> prevSummary.endBatteryPercent
+                    prevSummary.chargingStartPercent > 0 -> prevSummary.chargingStartPercent
+                    else -> curPct
+                }
+                val record = DailyHistoryRecord(
+                    id = "${endAt}_${UUID.randomUUID().toString().take(8)}",
+                    startedAtMs = startAt,
+                    endedAtMs = endAt,
+                    startBatteryPercent = startPct,
+                    endBatteryPercent = endPct,
+                    triggerReason = triggerReason,
+                    summary = prevSummary.copy(chargingDetectedAtMs = 0L, chargingStartPercent = 0),
+                    appStats = prevStats
+                )
+                store.saveDailyHistoryRecord(record)
+            }
+            store.clearAppStats()
+            store.saveDailySummary(freshSummary)
+            serviceHandler.post {
+                notifyClientsSimple(MonitorIpc.MSG_DATA_UPDATED)
+                broadcastSnapshotToClients()
+            }
+        }
+
+        if (dailyEnabled && !isScreenOn && !isCharging) {
+            startStandbyAnchorIfNeeded()
+        }
+        refreshModeNotification(force = true)
+    }
+
     private fun handleChargingTransition(nowCharging: Boolean) {
         if (nowCharging) {
             settleStandbyAnchorIfActive()
+            if (dailyEnabled && monitorConfig.autoResetAfterCharge && hasArchivableDailyData()) {
+                val nowMs = System.currentTimeMillis()
+                val pct = batterySensor.currentBatteryPercent()
+                dailySummary = dailySummary.copy(
+                    chargingDetectedAtMs = if (dailySummary.chargingDetectedAtMs > 0L) {
+                        dailySummary.chargingDetectedAtMs
+                    } else {
+                        nowMs
+                    },
+                    chargingStartPercent = if (dailySummary.chargingDetectedAtMs > 0L) {
+                        dailySummary.chargingStartPercent
+                    } else {
+                        pct
+                    },
+                    endBatteryPercent = if (dailySummary.endBatteryPercent > 0) {
+                        dailySummary.endBatteryPercent
+                    } else {
+                        pct
+                    }
+                )
+                summaryDirty = true
+            }
             flushDirtyData(force = true)
-        } else if (dailyEnabled) {
-            dailySummary = dailySummary.copy(
-                lastUnplugMs = System.currentTimeMillis(),
-                lastUnplugPercent = batterySensor.currentBatteryPercent()
-            )
-            summaryDirty = true
-            if (!isScreenOn) {
-                startStandbyAnchorIfNeeded()
+        } else {
+            val archived = maybeAutoArchiveAfterCharge()
+            if (!archived && dailyEnabled) {
+                val nowMs = System.currentTimeMillis()
+                val pct = batterySensor.currentBatteryPercent()
+                dailySummary = dailySummary.copy(
+                    lastUnplugMs = nowMs,
+                    lastUnplugPercent = pct,
+                    startBatteryPercent = if (dailySummary.startBatteryPercent == 0) pct else dailySummary.startBatteryPercent,
+                    endBatteryPercent = if (pct > 0) pct else dailySummary.endBatteryPercent
+                )
+                summaryDirty = true
+                if (!isScreenOn) {
+                    startStandbyAnchorIfNeeded()
+                }
             }
         }
         reconcileLoops()
@@ -470,11 +665,11 @@ class MonitorService : Service() {
         dailyJob = serviceScope.launch {
             var prevElapsedMs = 0L
             while (isActive && dailyEnabled && !gameOverlayActive && isScreenOn && !isCharging) {
-                val intervalMs = monitorConfig.dailyIntervalMs.coerceIn(3000L, 10000L)
+                val intervalMs = monitorConfig.dailyIntervalMs.coerceIn(3000L, 15000L)
                 val nowElapsedMs = SystemClock.elapsedRealtime()
                 val nowMs = System.currentTimeMillis()
                 val dtSec = if (prevElapsedMs > 0L) {
-                    ((nowElapsedMs - prevElapsedMs) / 1000.0).coerceIn(0.5, 15.0)
+                    ((nowElapsedMs - prevElapsedMs) / 1000.0).coerceIn(0.5, 25.0)
                 } else {
                     0.0
                 }
@@ -502,11 +697,8 @@ class MonitorService : Service() {
                     broadcastSnapshotToClients()
                 }
 
-                if (monitorConfig.showPowerInNotification &&
-                    (nowElapsedMs - lastNotifElapsedMs) >= NOTIF_REFRESH_INTERVAL_MS
-                ) {
-                    lastNotifElapsedMs = nowElapsedMs
-                    refreshModeNotification(force = true)
+                if (monitorConfig.showPowerInNotification && isScreenOn) {
+                    refreshModeNotification(force = false)
                 }
 
                 flushDirtyData(force = false)
@@ -534,6 +726,7 @@ class MonitorService : Service() {
 
             var prevElapsedMs = SystemClock.elapsedRealtime()
             var tickCount = 0
+            var prevCpuStat: HardwareProbe.CpuStatSnapshot? = null
 
             while (isActive && gameOverlayActive && (isScreenOn || recActive)) {
                 val intervalMs = monitorConfig.gameIntervalMs.coerceIn(500L, 2000L)
@@ -558,9 +751,19 @@ class MonitorService : Service() {
                     if (lines.isEmpty()) {
                         closeSamplingShellAsync()
                         shell = null
+                        prevCpuStat = null
                         readFallbackBatterySample(nowMs)
                     } else {
-                        parseRootSample(lines, caps, hasUsage, dtSec.coerceAtLeast(0.5), nowMs)
+                        val parsed = parseRootSample(
+                            lines = lines,
+                            caps = caps,
+                            hasUsage = hasUsage,
+                            dtSec = dtSec.coerceAtLeast(0.5),
+                            nowMs = nowMs,
+                            prevCpuStat = prevCpuStat
+                        )
+                        prevCpuStat = parsed.cpuStat
+                        parsed.sample
                     }
                 } else {
                     readFallbackBatterySample(nowMs)
@@ -586,9 +789,7 @@ class MonitorService : Service() {
                     finalizeRecording()
                 }
 
-                if (tickCount % 4 == 0) {
-                    refreshModeNotification(force = true)
-                }
+                refreshModeNotification(force = false)
                 flushDirtyData(force = false)
                 delay(intervalMs)
             }
@@ -610,20 +811,30 @@ class MonitorService : Service() {
         )
     }
 
+    private data class ParsedRootTick(
+        val sample: TelemetrySample,
+        val cpuStat: HardwareProbe.CpuStatSnapshot?
+    )
+
     private fun parseRootSample(
         lines: List<String>,
         caps: HardwareCapabilities,
         hasUsage: Boolean,
         dtSec: Double,
-        nowMs: Long
-    ): TelemetrySample {
+        nowMs: Long,
+        prevCpuStat: HardwareProbe.CpuStatSnapshot?
+    ): ParsedRootTick {
         var rawCur = 0L
         var rawVol = 0L
         var statusRaw = ""
         var cap = 0
         var rawBatTemp = ""
         var rawSocTemp = ""
+        var rawGpuTemp = ""
+        var rawSkinTemp = ""
         var drmRaw = ""
+        var rawGpuFreq = ""
+        var rawGpuBusy = ""
 
         val sysfsLine = lines.firstOrNull { it.startsWith("SYSFS|") }
         if (sysfsLine != null) {
@@ -634,7 +845,44 @@ class MonitorService : Service() {
             cap = parts.getOrNull(4)?.trim()?.toIntOrNull() ?: 0
             rawBatTemp = parts.getOrNull(5).orEmpty()
             rawSocTemp = parts.getOrNull(6).orEmpty()
-            drmRaw = parts.getOrNull(7).orEmpty()
+            rawGpuTemp = parts.getOrNull(7).orEmpty()
+            rawSkinTemp = parts.getOrNull(8).orEmpty()
+            drmRaw = parts.getOrNull(9).orEmpty()
+            rawGpuFreq = parts.getOrNull(10).orEmpty()
+            rawGpuBusy = parts.getOrNull(11).orEmpty()
+        }
+
+        val cpuFreqs = ArrayList<Int>(caps.cpuClusters.size)
+        val cpuCaps = ArrayList<Int>(caps.cpuClusters.size)
+        val cpufLine = lines.firstOrNull { it.startsWith("CPUF|") }
+        if (cpufLine != null) {
+            val items = cpufLine.removePrefix("CPUF|").split(";")
+            items.forEach { item ->
+                if (item.isNotEmpty()) {
+                    val pair = item.split(":")
+                    cpuFreqs.add(HardwareProbe.parseFreqMhz(pair.getOrElse(0) { "" }))
+                    cpuCaps.add(HardwareProbe.parseFreqMhz(pair.getOrElse(1) { "" }))
+                }
+            }
+        }
+
+        val currCpuStat = HardwareProbe.parseProcStatLines(lines)
+        val (cpuLoadPct, clusterLoadPcts) = HardwareProbe.computeCpuUtilization(
+            prev = prevCpuStat,
+            curr = currCpuStat,
+            clusters = caps.cpuClusters
+        )
+
+        var gpuFreqMhz = HardwareProbe.parseFreqMhz(rawGpuFreq)
+        var gpuLoadPct = HardwareProbe.parseGpuBusyPct(rawGpuBusy)
+        val kfas = HardwareProbe.parseKfasStatusLines(lines)
+        if (kfas != null && kfas.gpuValid) {
+            if (gpuFreqMhz <= 0 && kfas.gpuFreqMhz > 0) {
+                gpuFreqMhz = kfas.gpuFreqMhz
+            }
+            if (gpuLoadPct <= 0.0 && kfas.gpuBusyPct > 0.0) {
+                gpuLoadPct = kfas.gpuBusyPct
+            }
         }
 
         val power = HardwareProbe.computePower(
@@ -645,6 +893,8 @@ class MonitorService : Service() {
         )
         val batTempC = HardwareProbe.parseThermalCelsius(rawBatTemp)
         val socTempC = HardwareProbe.parseThermalCelsius(rawSocTemp)
+        val gpuTempC = HardwareProbe.parseThermalCelsius(rawGpuTemp)
+        val skinTempC = HardwareProbe.parseThermalCelsius(rawSkinTemp)
 
         var fps = 0.0
         var jank = 0
@@ -667,7 +917,7 @@ class MonitorService : Service() {
         }
         val fgLabel = if (fgPkg.isNotEmpty()) tracker.resolveAppLabel(fgPkg) else "桌面 / 系统"
 
-        return TelemetrySample(
+        val sample = TelemetrySample(
             timestampMs = nowMs,
             powerW = power.powerW,
             currentMa = power.currentMa,
@@ -676,13 +926,35 @@ class MonitorService : Service() {
             isCharging = power.isCharging,
             batteryTempC = batTempC,
             socTempC = socTempC,
+            gpuTempC = gpuTempC,
+            skinTempC = skinTempC,
             fps = fps,
             jankFrames = jank,
             foregroundPkg = fgPkg,
             foregroundLabel = fgLabel,
             rawCurrent = rawCur,
-            rawVoltage = rawVol
+            rawVoltage = rawVol,
+            cpuLoadPct = cpuLoadPct,
+            cpuFreqMhz = cpuFreqs,
+            cpuCapMhz = cpuCaps,
+            cpuClusterLoadPct = clusterLoadPcts,
+            gpuFreqMhz = gpuFreqMhz,
+            gpuLoadPct = gpuLoadPct,
+            schedActive = kfas?.active ?: false,
+            schedMode = kfas?.mode.orEmpty(),
+            schedTargetFps = kfas?.targetFps ?: 0,
+            schedPerf = kfas?.perf ?: 0,
+            schedBottleneck = kfas?.bottleneck.orEmpty(),
+            schedCritBusyPct = kfas?.critBusyPct ?: 0,
+            schedFrameUs = kfas?.frameUs ?: 0,
+            schedExecUs = kfas?.execUs ?: 0,
+            schedDelayUs = kfas?.delayUs ?: 0,
+            schedDqWaitUs = kfas?.dqWaitUs ?: 0,
+            schedDroppedTotal = kfas?.droppedTotal ?: 0,
+            schedRescuesTotal = kfas?.rescuesTotal ?: 0,
+            schedPreRescuesTotal = kfas?.preRescuesTotal ?: 0
         )
+        return ParsedRootTick(sample = sample, cpuStat = currCpuStat)
     }
 
     private fun accumulateDailyAndAppPower(
@@ -695,6 +967,12 @@ class MonitorService : Service() {
 
         if (countScreenOn) {
             val baseSince = if (dailySummary.trackingSinceMs == 0L) sample.timestampMs else dailySummary.trackingSinceMs
+            val startPct = if (dailySummary.startBatteryPercent == 0 && sample.batteryPercent > 0) {
+                sample.batteryPercent
+            } else {
+                dailySummary.startBatteryPercent
+            }
+            val endPct = if (sample.batteryPercent > 0) sample.batteryPercent else dailySummary.endBatteryPercent
             val pts = if (dailySummary.recentPowerPoints.size >= 90) {
                 dailySummary.recentPowerPoints.drop(1) + sample.powerW
             } else {
@@ -702,6 +980,8 @@ class MonitorService : Service() {
             }
             dailySummary = dailySummary.copy(
                 trackingSinceMs = baseSince,
+                startBatteryPercent = startPct,
+                endBatteryPercent = endPct,
                 screenOnSeconds = dailySummary.screenOnSeconds + dtSec,
                 screenOnEnergyMwh = dailySummary.screenOnEnergyMwh + deltaMwh,
                 screenOnSampleCount = dailySummary.screenOnSampleCount + 1,
@@ -756,7 +1036,12 @@ class MonitorService : Service() {
         standbyAnchorChargeUah = batterySensor.readChargeCounterUah()
         standbyAnchorVoltageMv = batterySensor.currentVoltageMv().coerceIn(2800, 4800)
         if (dailySummary.trackingSinceMs == 0L) {
-            dailySummary = dailySummary.copy(trackingSinceMs = System.currentTimeMillis())
+            val pct = batterySensor.currentBatteryPercent()
+            dailySummary = dailySummary.copy(
+                trackingSinceMs = System.currentTimeMillis(),
+                startBatteryPercent = if (dailySummary.startBatteryPercent == 0) pct else dailySummary.startBatteryPercent,
+                endBatteryPercent = if (pct > 0) pct else dailySummary.endBatteryPercent
+            )
             summaryDirty = true
         }
     }
@@ -786,7 +1071,9 @@ class MonitorService : Service() {
             }
         }
 
+        val curPct = batterySensor.currentBatteryPercent()
         dailySummary = dailySummary.copy(
+            endBatteryPercent = if (curPct > 0) curPct else dailySummary.endBatteryPercent,
             screenOffSeconds = dailySummary.screenOffSeconds + dtSec,
             screenOffMah = dailySummary.screenOffMah + deltaMah,
             screenOffEnergyMwh = dailySummary.screenOffEnergyMwh + deltaMwh
@@ -794,27 +1081,101 @@ class MonitorService : Service() {
         summaryDirty = true
     }
 
+    private var prevRecKfasDrop = -1
+    private var prevRecKfasRescue = -1
+    private var prevRecKfasPreRescue = -1
+    private var recLastSchedMode = ""
+
     private fun beginRecording(durationSec: Int) {
         val pkg = latestSample.foregroundPkg.ifBlank { "system" }
         val label = latestSample.foregroundLabel.ifBlank { "当前前台" }
+        val intervalMs = monitorConfig.gameIntervalMs.coerceIn(500L, 2000L)
+        val seedSample = latestSample
         val state = synchronized(recordingLock) {
             recActive = true
             recStartMs = System.currentTimeMillis()
             recPlannedSec = durationSec.coerceAtLeast(0)
+            recIntervalMs = intervalMs
             recTargetPkg = pkg
             recTargetLabel = label
+            recEnvSnapshot = ""
+            recLastSchedMode = if (seedSample.schedActive) seedSample.schedMode else ""
+            prevRecKfasDrop = if (seedSample.schedActive) seedSample.schedDroppedTotal else -1
+            prevRecKfasRescue = if (seedSample.schedActive) seedSample.schedRescuesTotal else -1
+            prevRecKfasPreRescue = if (seedSample.schedActive) seedSample.schedPreRescuesTotal else -1
             recSamples.clear()
+            if (seedSample.timestampMs > 0L) {
+                recSamples.add(buildBenchmarkSample(0f, seedSample, 0, 0, 0))
+            }
             ActiveRecordingState(
                 isRecording = true,
                 targetPkg = pkg,
                 targetLabel = label,
-                plannedDurationSec = recPlannedSec
+                plannedDurationSec = recPlannedSec,
+                sampleCount = recSamples.size,
+                currentAvgFps = if (seedSample.fps > 0.0) seedSample.fps else 0.0,
+                currentAvgPowerW = seedSample.powerW
             )
         }
         currentRecordingState = state
         hudView.updateSample(latestSample, state)
         refreshModeNotification(force = true)
         broadcastSnapshotToClients()
+
+        val caps = capabilities
+        if (caps?.hasRoot == true) {
+            val kfasDir = caps.kfasDir
+            val startAt = recStartMs
+            serviceScope.launch(Dispatchers.IO) {
+                val env = HardwareProbe.captureEnvSnapshot(kfasDir)
+                if (env.isNotEmpty()) {
+                    synchronized(recordingLock) {
+                        if (recActive && recStartMs == startAt) {
+                            recEnvSnapshot = env
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildBenchmarkSample(
+        elapsedSec: Float,
+        sample: TelemetrySample,
+        droppedDelta: Int,
+        rescuesDelta: Int,
+        preRescuesDelta: Int
+    ): BenchmarkSample {
+        val includeSched = sample.schedActive || sample.schedFrameUs > 0
+        return BenchmarkSample(
+            elapsedSec = elapsedSec,
+            powerW = sample.powerW,
+            fps = sample.fps,
+            currentMa = sample.currentMa,
+            voltageV = sample.voltageV,
+            batteryTempC = sample.batteryTempC,
+            socTempC = sample.socTempC,
+            foregroundPkg = sample.foregroundPkg,
+            jankFrames = sample.jankFrames,
+            gpuTempC = sample.gpuTempC,
+            skinTempC = sample.skinTempC,
+            cpuLoadPct = sample.cpuLoadPct,
+            cpuFreqMhz = sample.cpuFreqMhz,
+            cpuCapMhz = sample.cpuCapMhz,
+            cpuClusterLoadPct = sample.cpuClusterLoadPct,
+            gpuFreqMhz = sample.gpuFreqMhz,
+            gpuLoadPct = sample.gpuLoadPct,
+            schedPerf = if (includeSched) sample.schedPerf else 0,
+            schedBottleneck = if (includeSched) sample.schedBottleneck else "",
+            schedCritBusyPct = if (includeSched) sample.schedCritBusyPct else 0,
+            schedFrameUs = if (includeSched) sample.schedFrameUs else 0,
+            schedExecUs = if (includeSched) sample.schedExecUs else 0,
+            schedDelayUs = if (includeSched) sample.schedDelayUs else 0,
+            schedDqWaitUs = if (includeSched) sample.schedDqWaitUs else 0,
+            schedDroppedDelta = droppedDelta,
+            schedRescuesDelta = rescuesDelta,
+            schedPreRescuesDelta = preRescuesDelta
+        )
     }
 
     private fun recordTick(sample: TelemetrySample, nowMs: Long): ActiveRecordingState {
@@ -824,19 +1185,28 @@ class MonitorService : Service() {
                 recTargetPkg = sample.foregroundPkg
                 recTargetLabel = sample.foregroundLabel
             }
+            var droppedDelta = 0
+            var rescuesDelta = 0
+            var preRescuesDelta = 0
+            if (sample.schedActive) {
+                if (sample.schedMode.isNotEmpty()) {
+                    recLastSchedMode = sample.schedMode
+                }
+                if (prevRecKfasDrop >= 0 && sample.schedDroppedTotal >= prevRecKfasDrop) {
+                    droppedDelta = sample.schedDroppedTotal - prevRecKfasDrop
+                }
+                if (prevRecKfasRescue >= 0 && sample.schedRescuesTotal >= prevRecKfasRescue) {
+                    rescuesDelta = sample.schedRescuesTotal - prevRecKfasRescue
+                }
+                if (prevRecKfasPreRescue >= 0 && sample.schedPreRescuesTotal >= prevRecKfasPreRescue) {
+                    preRescuesDelta = sample.schedPreRescuesTotal - prevRecKfasPreRescue
+                }
+                prevRecKfasDrop = sample.schedDroppedTotal
+                prevRecKfasRescue = sample.schedRescuesTotal
+                prevRecKfasPreRescue = sample.schedPreRescuesTotal
+            }
             val elapsed = ((nowMs - recStartMs) / 1000.0).toFloat()
-            recSamples.add(
-                BenchmarkSample(
-                    elapsedSec = elapsed,
-                    powerW = sample.powerW,
-                    fps = sample.fps,
-                    currentMa = sample.currentMa,
-                    voltageV = sample.voltageV,
-                    batteryTempC = sample.batteryTempC,
-                    socTempC = sample.socTempC,
-                    foregroundPkg = sample.foregroundPkg
-                )
-            )
+            recSamples.add(buildBenchmarkSample(elapsed, sample, droppedDelta, rescuesDelta, preRescuesDelta))
             val validFps = recSamples.map { it.fps }.filter { it > 0.0 }
             val avgFps = if (validFps.isNotEmpty()) validFps.average() else 0.0
             val avgW = recSamples.map { it.powerW }.average()
@@ -862,26 +1232,149 @@ class MonitorService : Service() {
             if (recSamples.isEmpty()) return@synchronized null
 
             val samplesCopy = recSamples.toList()
+            val envSnap = recEnvSnapshot
+            val schedMode = recLastSchedMode
+            val intervalMs = recIntervalMs
             recSamples.clear()
+            recEnvSnapshot = ""
+            recLastSchedMode = ""
+            prevRecKfasDrop = -1
+            prevRecKfasRescue = -1
+            prevRecKfasPreRescue = -1
+
             val durationSec = ((System.currentTimeMillis() - recStartMs) / 1000L).coerceAtLeast(1L)
             val fpsList = samplesCopy.map { it.fps }.filter { it > 0.0 }.sorted()
             val avgFps = if (fpsList.isNotEmpty()) fpsList.average() else 0.0
-            val lowCount = if (fpsList.isNotEmpty()) ceil(fpsList.size * 0.01).toInt().coerceAtLeast(1) else 0
-            val low1PctFps = if (lowCount > 0) fpsList.take(lowCount).average() else 0.0
+            val low1Count = if (fpsList.isNotEmpty()) ceil(fpsList.size * 0.01).toInt().coerceAtLeast(1) else 0
+            val low5Count = if (fpsList.isNotEmpty()) ceil(fpsList.size * 0.05).toInt().coerceAtLeast(1) else 0
+            val low1PctFps = if (low1Count > 0) fpsList.take(low1Count).average() else 0.0
+            val low5PctFps = if (low5Count > 0) fpsList.take(low5Count).average() else 0.0
             val minFps = fpsList.firstOrNull() ?: 0.0
             val maxFps = fpsList.lastOrNull() ?: 0.0
+            val fpsStdDev = computeStdDev(fpsList, avgFps)
             val dropThreshold = if (avgFps > 0.0) avgFps * 0.85 else 0.0
+            val severeThreshold = if (avgFps > 0.0) avgFps * 0.70 else 0.0
             val dropRatio = if (fpsList.isNotEmpty()) {
                 fpsList.count { it < dropThreshold }.toDouble() * 100.0 / fpsList.size
             } else {
                 0.0
             }
+            val severeDropRatio = if (fpsList.isNotEmpty()) {
+                fpsList.count { it < severeThreshold }.toDouble() * 100.0 / fpsList.size
+            } else {
+                0.0
+            }
+            val totalJank = samplesCopy.sumOf { it.jankFrames }
 
-            val avgPowerW = samplesCopy.map { it.powerW }.average()
-            val peakPowerW = samplesCopy.maxOfOrNull { it.powerW } ?: 0.0
+            val powerList = samplesCopy.map { it.powerW }
+            val avgPowerW = powerList.average()
+            val peakPowerW = powerList.maxOrNull() ?: 0.0
+            val powerStdDevW = computeStdDev(powerList, avgPowerW)
             val fpsPerWatt = if (avgPowerW > 0.05) avgFps / avgPowerW else 0.0
-            val peakBat = samplesCopy.maxOfOrNull { it.batteryTempC } ?: 0.0
-            val peakSoc = samplesCopy.maxOfOrNull { it.socTempC } ?: 0.0
+
+            var totalEnergyMwh = 0.0
+            if (samplesCopy.size == 1) {
+                totalEnergyMwh = samplesCopy[0].powerW * 1000.0 * ((intervalMs / 1000.0) / 3600.0)
+            } else {
+                for (i in 1 until samplesCopy.size) {
+                    val dt = (samplesCopy[i].elapsedSec - samplesCopy[i - 1].elapsedSec).toDouble().coerceIn(0.1, 10.0)
+                    val avgPairW = (samplesCopy[i].powerW + samplesCopy[i - 1].powerW) * 0.5
+                    totalEnergyMwh += avgPairW * 1000.0 * (dt / 3600.0)
+                }
+            }
+
+            val batTemps = samplesCopy.map { it.batteryTempC }.filter { it > 0.0 }
+            val socTemps = samplesCopy.map { it.socTempC }.filter { it > 0.0 }
+            val gpuTemps = samplesCopy.map { it.gpuTempC }.filter { it > 0.0 }
+            val skinTemps = samplesCopy.map { it.skinTempC }.filter { it > 0.0 }
+
+            val avgBat = if (batTemps.isNotEmpty()) batTemps.average() else 0.0
+            val peakBat = batTemps.maxOrNull() ?: 0.0
+            val avgSoc = if (socTemps.isNotEmpty()) socTemps.average() else 0.0
+            val peakSoc = socTemps.maxOrNull() ?: 0.0
+            val avgGpuT = if (gpuTemps.isNotEmpty()) gpuTemps.average() else 0.0
+            val peakGpuT = gpuTemps.maxOrNull() ?: 0.0
+            val peakSkinT = skinTemps.maxOrNull() ?: 0.0
+
+            val cpuLoads = samplesCopy.map { it.cpuLoadPct }.filter { it > 0.0 }
+            val avgCpuLoad = if (cpuLoads.isNotEmpty()) cpuLoads.average() else 0.0
+
+            val capsMeta = capabilities?.cpuClusters ?: emptyList()
+            val clusterCount = maxOf(capsMeta.size, samplesCopy.maxOfOrNull { it.cpuFreqMhz.size } ?: 0)
+            val clusterSummaries = ArrayList<ClusterBenchmarkSummary>(clusterCount)
+            for (i in 0 until clusterCount) {
+                val meta = capsMeta.getOrNull(i)
+                val freqs = samplesCopy.mapNotNull { it.cpuFreqMhz.getOrNull(i)?.takeIf { f -> f > 0 } }
+                val capVals = samplesCopy.mapNotNull { it.cpuCapMhz.getOrNull(i)?.takeIf { c -> c > 0 } }
+                val clLoads = samplesCopy.mapNotNull {
+                    if (i < it.cpuClusterLoadPct.size) it.cpuClusterLoadPct[i] else null
+                }
+                val hwMax = meta?.cpuinfoMaxMhz?.takeIf { it > 0 }
+                    ?: capVals.maxOrNull()
+                    ?: freqs.maxOrNull()
+                    ?: 0
+                val avgF = if (freqs.isNotEmpty()) freqs.average() else 0.0
+                val maxF = freqs.maxOrNull() ?: 0
+                val minF = freqs.minOrNull() ?: 0
+                val avgCap = if (capVals.isNotEmpty()) capVals.average() else hwMax.toDouble()
+                val throttleRatio = if (capVals.isNotEmpty() && hwMax > 0) {
+                    val threshold = (hwMax * 0.98).toInt()
+                    capVals.count { it < threshold } * 100.0 / capVals.size
+                } else {
+                    0.0
+                }
+                val avgL = if (clLoads.isNotEmpty()) clLoads.average() else 0.0
+                clusterSummaries.add(
+                    ClusterBenchmarkSummary(
+                        policyName = meta?.policyName ?: "policy$i",
+                        label = meta?.shortLabel ?: "C$i",
+                        hardwareMaxMhz = hwMax,
+                        avgFreqMhz = avgF,
+                        maxFreqMhz = maxF,
+                        minFreqMhz = minF,
+                        avgCapMhz = avgCap,
+                        throttleRatioPct = throttleRatio,
+                        avgLoadPct = avgL
+                    )
+                )
+            }
+
+            val gpuFreqs = samplesCopy.map { it.gpuFreqMhz }.filter { it > 0 }
+            val avgGpuFreq = if (gpuFreqs.isNotEmpty()) gpuFreqs.average() else 0.0
+            val peakGpuFreq = gpuFreqs.maxOrNull() ?: 0
+            val hasGpuSamples = gpuFreqs.isNotEmpty() || samplesCopy.any { it.gpuLoadPct > 0.0 }
+            val avgGpuLoad = if (hasGpuSamples) samplesCopy.map { it.gpuLoadPct }.average() else 0.0
+            val peakGpuLoad = if (hasGpuSamples) samplesCopy.maxOfOrNull { it.gpuLoadPct } ?: 0.0 else 0.0
+
+            val schedSamples = samplesCopy.filter {
+                it.schedBottleneck.isNotEmpty() || it.schedFrameUs > 0 || it.schedPerf > 0
+            }
+            val hasSched = schedSamples.isNotEmpty()
+            val avgPerf = if (hasSched) schedSamples.map { it.schedPerf }.average() else 0.0
+            val avgFrameUs = if (hasSched) schedSamples.map { it.schedFrameUs }.average() else 0.0
+            val avgExecUs = if (hasSched) schedSamples.map { it.schedExecUs }.average() else 0.0
+            val avgDelayUs = if (hasSched) schedSamples.map { it.schedDelayUs }.average() else 0.0
+            val avgDqUs = if (hasSched) schedSamples.map { it.schedDqWaitUs }.average() else 0.0
+            val droppedTotal = schedSamples.sumOf { it.schedDroppedDelta }
+            val rescuesTotal = schedSamples.sumOf { it.schedRescuesDelta }
+            val preRescuesTotal = schedSamples.sumOf { it.schedPreRescuesDelta }
+            val bnDist = if (hasSched) {
+                val bnNonEmpty = schedSamples.map { it.schedBottleneck }.filter { it.isNotEmpty() }
+                if (bnNonEmpty.isNotEmpty()) {
+                    bnNonEmpty.groupingBy { it }
+                        .eachCount()
+                        .entries
+                        .sortedByDescending { it.value }
+                        .joinToString(" · ") { (bn, cnt) ->
+                            val pct = cnt * 100.0 / bnNonEmpty.size
+                            String.format(Locale.US, "%s %.0f%%", bn, pct)
+                        }
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
 
             val topPkg = samplesCopy
                 .map { it.foregroundPkg }
@@ -909,7 +1402,37 @@ class MonitorService : Service() {
                 fpsPerWatt = fpsPerWatt,
                 peakBatteryTempC = peakBat,
                 peakSocTempC = peakSoc,
-                samples = samplesCopy
+                samples = samplesCopy,
+                sampleIntervalMs = intervalMs,
+                low5PctFps = low5PctFps,
+                fpsStdDev = fpsStdDev,
+                severeDropRatioPct = severeDropRatio,
+                totalJankFrames = totalJank,
+                powerStdDevW = powerStdDevW,
+                totalEnergyMwh = totalEnergyMwh,
+                avgBatteryTempC = avgBat,
+                avgSocTempC = avgSoc,
+                avgGpuTempC = avgGpuT,
+                peakGpuTempC = peakGpuT,
+                peakSkinTempC = peakSkinT,
+                avgCpuLoadPct = avgCpuLoad,
+                clusterSummaries = clusterSummaries,
+                avgGpuFreqMhz = avgGpuFreq,
+                peakGpuFreqMhz = peakGpuFreq,
+                avgGpuLoadPct = avgGpuLoad,
+                peakGpuLoadPct = peakGpuLoad,
+                hasSchedulerTelemetry = hasSched,
+                schedulerMode = schedMode,
+                avgSchedPerf = avgPerf,
+                avgSchedFrameUs = avgFrameUs,
+                avgSchedExecUs = avgExecUs,
+                avgSchedDelayUs = avgDelayUs,
+                avgSchedDqWaitUs = avgDqUs,
+                schedDroppedTotal = droppedTotal,
+                schedRescuesTotal = rescuesTotal,
+                schedPreRescuesTotal = preRescuesTotal,
+                schedBottleneckDist = bnDist,
+                envSnapshot = envSnap
             )
         }
 
@@ -918,15 +1441,25 @@ class MonitorService : Service() {
             if (hudView.isAttached) {
                 hudView.showSavedFeedback(session.avgFps, session.avgPowerW)
             }
-            serviceScope.launch(Dispatchers.IO) {
+            enqueueDiskTask {
                 store.saveSession(session)
-                withContext(Dispatchers.Main.immediate) {
+                serviceHandler.post {
                     notifyClientsSimple(MonitorIpc.MSG_DATA_UPDATED)
                 }
             }
         }
         refreshModeNotification(force = true)
         broadcastSnapshotToClients()
+    }
+
+    private fun computeStdDev(values: List<Double>, mean: Double): Double {
+        if (values.size < 2) return 0.0
+        var sumSq = 0.0
+        for (v in values) {
+            val d = v - mean
+            sumSq += d * d
+        }
+        return sqrt(sumSq / values.size)
     }
 
     private fun flushDirtyData(force: Boolean) {
@@ -940,12 +1473,18 @@ class MonitorService : Service() {
         appStatsDirty = false
         summaryDirty = false
 
-        serviceScope.launch(Dispatchers.IO) {
+        enqueueDiskTask {
             if (statsSnapshot != null) store.saveAppStats(statsSnapshot)
             if (summarySnapshot != null) store.saveDailySummary(summarySnapshot)
-            withContext(Dispatchers.Main.immediate) {
+            serviceHandler.post {
                 notifyClientsSimple(MonitorIpc.MSG_DATA_UPDATED)
             }
+        }
+    }
+
+    private fun enqueueDiskTask(block: () -> Unit) {
+        if (!diskExecutor.isShutdown) {
+            runCatching { diskExecutor.execute(block) }
         }
     }
 
@@ -997,41 +1536,102 @@ class MonitorService : Service() {
     }
 
     private fun refreshModeNotification(force: Boolean) {
-        if (!force) return
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val effectiveNotifMs = monitorConfig.notifIntervalMs
+            .coerceIn(5_000L, 30_000L)
+            .coerceAtLeast(monitorConfig.dailyIntervalMs)
+        val minIntervalMs = if (gameOverlayActive) {
+            effectiveNotifMs.coerceAtMost(5_000L)
+        } else {
+            effectiveNotifMs
+        }
+        if (!force && lastNotifElapsedMs > 0L && (nowElapsed - lastNotifElapsedMs) < minIntervalMs) {
+            return
+        }
+
+        val modeKey: String
         val title: String
         val body: String
         when {
             gameOverlayActive && currentRecordingState.isRecording -> {
+                modeKey = "game_rec"
                 val fpsLabel = if (latestSample.fps > 0.0) {
                     String.format(Locale.US, "%.1f FPS", latestSample.fps)
                 } else {
                     "-- FPS"
                 }
-                title = String.format(Locale.US, "游戏记录中 · %s · %.2f W", fpsLabel, latestSample.powerW)
+                title = String.format(
+                    Locale.US,
+                    "游戏记录中 · %s · 当前 %.2f W · 均 %.2f W",
+                    fpsLabel,
+                    latestSample.powerW,
+                    currentRecordingState.currentAvgPowerW
+                )
                 body = "${currentRecordingState.targetLabel} · 已录制 ${currentRecordingState.elapsedSec}s"
             }
             gameOverlayActive -> {
-                title = "游戏功耗悬浮窗运行中"
-                body = "轻点悬浮窗开始或结束记录，点击 × 关闭悬浮窗"
+                modeKey = "game_hud"
+                val fpsLabel = if (latestSample.fps > 0.0) {
+                    String.format(Locale.US, "%.1f FPS", latestSample.fps)
+                } else {
+                    "-- FPS"
+                }
+                title = String.format(Locale.US, "游戏悬浮窗 · %s · 当前 %.2f W", fpsLabel, latestSample.powerW)
+                body = "轻点悬浮窗开始或结束记录，点击 × 关闭"
             }
-            dailyEnabled && monitorConfig.showPowerInNotification && isScreenOn && !isCharging -> {
-                title = String.format(
+            dailyEnabled && isCharging -> {
+                modeKey = "daily_chg"
+                val pct = batterySensor.currentBatteryPercent()
+                title = String.format(Locale.US, "充电中 · 电量 %d%% · 日用待命", pct)
+                body = if (monitorConfig.autoResetAfterCharge && dailySummary.chargingDetectedAtMs > 0L) {
+                    "拔掉电源后自动归档上轮并开始新记录"
+                } else {
+                    "充电期间暂停放电功耗统计"
+                }
+            }
+            dailyEnabled && !isScreenOn -> {
+                modeKey = "daily_off"
+                val avgText = if (dailySummary.screenOnSeconds >= 1.0) {
+                    String.format(Locale.US, "%.2f W", dailySummary.screenOnAvgPowerW)
+                } else {
+                    "-- W"
+                }
+                title = "息屏待机监测中 · 亮屏均功 $avgText"
+                body = "息屏零唤醒统计 · 亮屏后恢复刷新"
+            }
+            dailyEnabled && monitorConfig.showPowerInNotification -> {
+                modeKey = "daily_on"
+                val avgText = if (dailySummary.screenOnSeconds >= 1.0) {
+                    String.format(Locale.US, "%.2f W", dailySummary.screenOnAvgPowerW)
+                } else {
+                    "-- W"
+                }
+                title = String.format(Locale.US, "当前 %.2f W · 均功 %s", latestSample.powerW, avgText)
+                val fgName = latestSample.foregroundLabel.ifBlank { "桌面 / 系统" }
+                body = String.format(
                     Locale.US,
-                    "日用监测 · %.2f W · %.1f°C",
-                    latestSample.powerW,
-                    latestSample.batteryTempC
+                    "耗电 %.1f mWh · %.1f°C · %s",
+                    dailySummary.totalEnergyMwh,
+                    latestSample.batteryTempC,
+                    fgName
                 )
-                body = "前台: ${latestSample.foregroundLabel.ifBlank { "桌面 / 系统" }}"
             }
             dailyEnabled -> {
+                modeKey = "daily_silent"
                 title = "日用功耗静默记录中"
                 body = "独立低占用通道 · 零 Root · 息屏零唤醒"
             }
             else -> {
+                modeKey = "stopped"
                 title = "Pulse 监测已暂停"
                 body = "即将停止服务"
             }
         }
+
+        val key = "$modeKey|$title|$body"
+        if (key == lastNotifKey) return
+        lastNotifKey = key
+        lastNotifElapsedMs = nowElapsed
         val manager = getSystemService(NotificationManager::class.java) ?: return
         manager.notify(NOTIFICATION_ID, buildNotification(title, body))
     }
@@ -1047,10 +1647,18 @@ class MonitorService : Service() {
         if (shell != null) {
             Thread { runCatching { shell.close() } }.start()
         }
-        runCatching {
-            if (appStatsDirty) store.saveAppStats(LinkedHashMap(appStatsMap))
-            if (summaryDirty) store.saveDailySummary(dailySummary)
+        val statsToFlush = if (appStatsDirty) LinkedHashMap(appStatsMap) else null
+        val summaryToFlush = if (summaryDirty) dailySummary else null
+        appStatsDirty = false
+        summaryDirty = false
+        if (statsToFlush != null || summaryToFlush != null) {
+            enqueueDiskTask {
+                if (statsToFlush != null) store.saveAppStats(statsToFlush)
+                if (summaryToFlush != null) store.saveDailySummary(summaryToFlush)
+            }
         }
+        diskExecutor.shutdown()
+        runCatching { diskExecutor.awaitTermination(1_500L, TimeUnit.MILLISECONDS) }
         hudView.hide()
         serviceScope.cancel()
         super.onDestroy()

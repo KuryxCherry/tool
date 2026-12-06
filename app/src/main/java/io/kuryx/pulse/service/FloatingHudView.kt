@@ -372,15 +372,38 @@ class FloatingHudView(
         }
 
         if (!currentConfig.compactMode) {
-            val curText = String.format(Locale.US, "%.0f", abs(sample.currentMa))
-            val voltText = String.format(Locale.US, "%.2f", sample.voltageV)
-            val socText = if (sample.socTempC > 0.0) {
-                String.format(Locale.US, "%.1f°C", sample.socTempC)
+            if (sample.cpuFreqMhz.isNotEmpty() || sample.gpuFreqMhz > 0) {
+                val cpuText = if (sample.cpuFreqMhz.isNotEmpty()) {
+                    val freqStr = sample.cpuFreqMhz.joinToString("/") { mhz ->
+                        if (mhz > 0) String.format(Locale.US, "%.1f", mhz / 1000.0) else "-"
+                    }
+                    "CPU ${freqStr}G"
+                } else {
+                    ""
+                }
+                val gpuText = if (sample.gpuFreqMhz > 0) {
+                    "GPU ${sample.gpuFreqMhz}M ${sample.gpuLoadPct.roundToInt()}%"
+                } else {
+                    ""
+                }
+                val socText = if (sample.socTempC > 0.0) {
+                    String.format(Locale.US, "SoC %.0f°C", sample.socTempC)
+                } else {
+                    ""
+                }
+                val parts = listOf(cpuText, gpuText, socText).filter { it.isNotEmpty() }
+                subTv.text = parts.joinToString(" · ")
             } else {
-                "--"
+                val curText = String.format(Locale.US, "%.0f", abs(sample.currentMa))
+                val voltText = String.format(Locale.US, "%.2f", sample.voltageV)
+                val socText = if (sample.socTempC > 0.0) {
+                    String.format(Locale.US, "%.1f°C", sample.socTempC)
+                } else {
+                    "--"
+                }
+                val appName = sample.foregroundLabel.ifBlank { "System" }
+                subTv.text = "${curText} mA · ${voltText} V · SoC $socText · $appName"
             }
-            val appName = sample.foregroundLabel.ifBlank { "System" }
-            subTv.text = "${curText} mA · ${voltText} V · SoC $socText · $appName"
         }
     }
 

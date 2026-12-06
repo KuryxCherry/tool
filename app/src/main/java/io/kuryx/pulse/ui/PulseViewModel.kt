@@ -17,6 +17,7 @@ import io.kuryx.pulse.core.BackupEntry
 import io.kuryx.pulse.core.BatterySensor
 import io.kuryx.pulse.core.BenchmarkSession
 import io.kuryx.pulse.core.CalibrationConfig
+import io.kuryx.pulse.core.DailyHistoryRecord
 import io.kuryx.pulse.core.DailyPowerSummary
 import io.kuryx.pulse.core.DeviceFlashInfo
 import io.kuryx.pulse.core.FlashOpResult
@@ -46,6 +47,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.UUID
 
 data class FlashUiState(
     val isScanning: Boolean = false,
@@ -72,6 +74,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     val gameOverlayActive = TelemetryHub.gameOverlayActive
     val monitorConfig = TelemetryHub.monitorConfig
     val dailySummary = TelemetryHub.dailySummary
+    val dailyHistory = TelemetryHub.dailyHistory
     val capabilities = TelemetryHub.capabilities
     val latestSample = TelemetryHub.latestSample
     val historySamples = TelemetryHub.historySamples
@@ -224,10 +227,12 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val cfg = store.loadMonitorConfig()
             val summary = store.loadDailySummary()
+            val history = store.loadDailyHistory()
             val stats = store.loadAppStats().values.toList()
             val sessionsList = store.loadSessions()
             TelemetryHub.updateMonitorConfig(cfg)
             TelemetryHub.updateDailySummary(summary)
+            TelemetryHub.updateDailyHistory(history)
             TelemetryHub.updateAppStats(stats)
             TelemetryHub.updateSessions(sessionsList)
         }
@@ -346,6 +351,72 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
                 TelemetryHub.updateDailySummary(DailyPowerSummary())
             }
         }
+    }
+
+    fun archiveAndResetDaily() {
+        if (serviceMessenger != null) {
+            MonitorService.archiveDailyStats(getApplication())
+        } else {
+            viewModelScope.launch(Dispatchers.IO) {
+                val prevSummary = store.loadDailySummary()
+                val prevStats = store.loadAppStats().values.sortedByDescending { it.energyMwh }
+                val hasData = prevSummary.screenOnSeconds >= 5.0 ||
+                    prevSummary.screenOffSeconds >= 10.0 ||
+                    prevSummary.totalEnergyMwh >= 0.5 ||
+                    prevStats.isNotEmpty()
+                if (hasData) {
+                    val nowMs = System.currentTimeMillis()
+                    val startAt = when {
+                        prevSummary.trackingSinceMs > 0L -> prevSummary.trackingSinceMs
+                        prevSummary.lastUnplugMs > 0L -> prevSummary.lastUnplugMs
+                        else -> nowMs
+                    }
+                    val startPct = if (prevSummary.startBatteryPercent > 0) {
+                        prevSummary.startBatteryPercent
+                    } else {
+                        prevSummary.lastUnplugPercent
+                    }
+                    val record = DailyHistoryRecord(
+                        id = "${nowMs}_${UUID.randomUUID().toString().take(8)}",
+                        startedAtMs = startAt,
+                        endedAtMs = nowMs,
+                        startBatteryPercent = startPct,
+                        endBatteryPercent = prevSummary.endBatteryPercent,
+                        triggerReason = "手动归档",
+                        summary = prevSummary.copy(chargingDetectedAtMs = 0L, chargingStartPercent = 0),
+                        appStats = prevStats
+                    )
+                    store.saveDailyHistoryRecord(record)
+                }
+                store.clearAppStats()
+                store.clearDailySummary()
+                TelemetryHub.updateAppStats(emptyList())
+                TelemetryHub.updateDailySummary(DailyPowerSummary())
+                TelemetryHub.updateDailyHistory(store.loadDailyHistory())
+            }
+        }
+    }
+
+    fun deleteDailyHistoryRecord(id: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            store.deleteDailyHistoryRecord(id)
+            TelemetryHub.updateDailyHistory(store.loadDailyHistory())
+        }
+    }
+
+    fun clearDailyHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            store.clearDailyHistory()
+            TelemetryHub.updateDailyHistory(emptyList())
+        }
+    }
+
+    fun prepareDailyHistoryCsv(record: DailyHistoryRecord) {
+        pendingCsvContent = store.dailyHistoryToCsv(record)
+    }
+
+    fun buildSessionTuningSummary(session: BenchmarkSession): String {
+        return store.sessionToTuningSummary(session)
     }
 
     fun deleteSession(id: String) {

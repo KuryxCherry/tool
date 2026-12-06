@@ -21,6 +21,7 @@ class PulseApp : Application() {
         TelemetryHub.updateMonitorConfig(config)
         TelemetryHub.updateDailyMonitoring(config.dailyEnabled)
         TelemetryHub.updateDailySummary(store.loadDailySummary())
+        TelemetryHub.updateDailyHistory(store.loadDailyHistory())
         TelemetryHub.updateAppStats(store.loadAppStats().values.toList())
         TelemetryHub.updateSessions(store.loadSessions())
         TelemetryHub.updateStealthStatus(

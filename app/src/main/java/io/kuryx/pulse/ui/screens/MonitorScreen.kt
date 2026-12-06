@@ -41,6 +41,7 @@ import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.TextStyle
@@ -49,6 +50,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.kuryx.pulse.ui.PulseViewModel
 import io.kuryx.pulse.ui.components.DualMetricSparkline
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 
@@ -69,6 +72,7 @@ fun MonitorScreen(
     val recState by viewModel.recordingState.collectAsStateWithLifecycle()
     val stealth by viewModel.stealthStatus.collectAsStateWithLifecycle()
     val selectedPresetSec by viewModel.selectedTimedSec.collectAsStateWithLifecycle()
+    val cycleFmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
 
     val toggleColors = ToggleButtonDefaults.colors(
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -214,6 +218,22 @@ fun MonitorScreen(
                                 maxOf(dailySummary.maxBatteryTempC, sample.batteryTempC)
                             ),
                             modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    if (dailySummary.trackingSinceMs > 0L) {
+                        val battRangeText = if (dailySummary.startBatteryPercent > 0) {
+                            val curPct = sample.batteryPercent.takeIf { it > 0 } ?: dailySummary.endBatteryPercent
+                            " · 电量 ${dailySummary.startBatteryPercent}% → $curPct%"
+                        } else {
+                            ""
+                        }
+                        Text(
+                            text = "本轮自 ${cycleFmt.format(Date(dailySummary.trackingSinceMs))}$battRangeText",
+                            style = MaterialTheme.typography.labelSmall.merge(
+                                TextStyle(fontFeatureSettings = "tnum")
+                            ),
+                            color = contentColor.copy(alpha = 0.8f)
                         )
                     }
 
@@ -367,6 +387,42 @@ fun MonitorScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (sample.cpuFreqMhz.isNotEmpty() || sample.gpuFreqMhz > 0) {
+                                    val cpuDesc = if (sample.cpuFreqMhz.isNotEmpty()) {
+                                        val freqs = sample.cpuFreqMhz.joinToString("/") { mhz ->
+                                            if (mhz > 0) String.format(Locale.US, "%.1fG", mhz / 1000.0) else "-"
+                                        }
+                                        "CPU $freqs (${String.format(Locale.US, "%.0f%%", sample.cpuLoadPct)})"
+                                    } else {
+                                        ""
+                                    }
+                                    val gpuDesc = if (sample.gpuFreqMhz > 0) {
+                                        "GPU ${sample.gpuFreqMhz}M ${String.format(Locale.US, "%.0f%%", sample.gpuLoadPct)}"
+                                    } else {
+                                        ""
+                                    }
+                                    val gpuT = if (sample.gpuTempC > 0.0) {
+                                        String.format(Locale.US, "GPU %.1f°C", sample.gpuTempC)
+                                    } else {
+                                        ""
+                                    }
+                                    val schedDesc = if (sample.schedActive) {
+                                        "调度 ${sample.schedMode} Perf ${sample.schedPerf} (${sample.schedBottleneck})"
+                                    } else {
+                                        ""
+                                    }
+                                    Text(
+                                        text = listOf(cpuDesc, gpuDesc, gpuT, schedDesc)
+                                            .filter { it.isNotEmpty() }
+                                            .joinToString(" · "),
+                                        style = MaterialTheme.typography.labelSmall.merge(
+                                            TextStyle(fontFeatureSettings = "tnum")
+                                        ),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
 

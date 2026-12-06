@@ -27,6 +27,14 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
+import java.util.Locale
+
+data class ChartSeries(
+    val label: String,
+    val points: List<Double>,
+    val color: Color,
+    val unit: String = ""
+)
 
 @Composable
 fun ExpressiveMetricTile(
@@ -196,6 +204,155 @@ fun DualMetricSparkline(
                 )
             }
         }
+    }
+}
+
+@Composable
+fun MultiSeriesChart(
+    series: List<ChartSeries>,
+    modifier: Modifier = Modifier,
+    heightDp: Int = 136,
+    sharedScale: Boolean = true,
+    minScaleFloor: Double = 1.0,
+    showZeroBaseline: Boolean = false
+) {
+    val active = series.filter { it.points.size >= 2 }
+    val gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        active.chunked(2).forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                rowItems.forEach { s ->
+                    val maxVal = s.points.maxOrNull() ?: 0.0
+                    val avgVal = s.points.average()
+                    val summaryLabel = "${s.label} ${formatSeriesVal(avgVal)}/${formatSeriesVal(maxVal)}${s.unit}"
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Canvas(modifier = Modifier.size(8.dp)) {
+                            drawCircle(color = s.color)
+                        }
+                        Text(
+                            text = summaryLabel,
+                            style = MaterialTheme.typography.labelSmall.merge(
+                                TextStyle(fontFeatureSettings = "tnum")
+                            ),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                }
+                if (rowItems.size == 1) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(heightDp.dp)
+        ) {
+            val w = size.width
+            val h = size.height
+            if (w <= 0f || h <= 0f || active.isEmpty()) return@Canvas
+
+            for (i in 1..3) {
+                val y = h * (i / 4f)
+                drawLine(
+                    color = gridColor,
+                    start = Offset(0f, y),
+                    end = Offset(w, y),
+                    strokeWidth = 1.dp.toPx()
+                )
+            }
+
+            val globalRawMax = active.maxOfOrNull { it.points.maxOrNull() ?: 0.0 } ?: minScaleFloor
+            val globalMin = if (showZeroBaseline) {
+                0.0
+            } else {
+                val rawMin = active.minOfOrNull { it.points.minOrNull() ?: 0.0 } ?: 0.0
+                (rawMin - minScaleFloor * 0.2).coerceAtLeast(0.0)
+            }
+            val globalMax = maxOf(globalRawMax, globalMin + minScaleFloor)
+
+            active.forEachIndexed { idx, s ->
+                val minVal = if (sharedScale) {
+                    globalMin
+                } else if (showZeroBaseline) {
+                    0.0
+                } else {
+                    val rMin = s.points.minOrNull() ?: 0.0
+                    (rMin - minScaleFloor * 0.2).coerceAtLeast(0.0)
+                }
+                val maxVal = if (sharedScale) {
+                    globalMax
+                } else {
+                    maxOf(s.points.maxOrNull() ?: 0.0, minVal + minScaleFloor)
+                }
+                val span = (maxVal - minVal).coerceAtLeast(1e-3)
+                val stepX = w / (s.points.size - 1).coerceAtLeast(1)
+
+                val linePath = Path()
+                val fillPath = if (active.size <= 2 && idx == 0) Path() else null
+
+                s.points.forEachIndexed { pIdx, v ->
+                    val x = pIdx * stepX
+                    val ratio = ((v - minVal) / span).toFloat().coerceIn(0f, 1f)
+                    val y = h - ratio * (h * 0.86f) - h * 0.07f
+                    if (pIdx == 0) {
+                        linePath.moveTo(x, y)
+                        fillPath?.moveTo(x, h)
+                        fillPath?.lineTo(x, y)
+                    } else {
+                        linePath.lineTo(x, y)
+                        fillPath?.lineTo(x, y)
+                    }
+                    if (pIdx == s.points.lastIndex) {
+                        fillPath?.lineTo(x, h)
+                        fillPath?.close()
+                    }
+                }
+
+                if (fillPath != null) {
+                    drawPath(
+                        path = fillPath,
+                        brush = Brush.verticalGradient(
+                            colors = listOf(
+                                s.color.copy(alpha = 0.22f),
+                                s.color.copy(alpha = 0.0f)
+                            )
+                        )
+                    )
+                }
+                drawPath(
+                    path = linePath,
+                    color = s.color,
+                    style = Stroke(
+                        width = 2.2.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
+                )
+            }
+        }
+    }
+}
+
+private fun formatSeriesVal(v: Double): String {
+    return when {
+        v >= 100.0 -> String.format(Locale.US, "%.0f", v)
+        v >= 10.0 -> String.format(Locale.US, "%.1f", v)
+        else -> String.format(Locale.US, "%.2f", v)
     }
 }
 

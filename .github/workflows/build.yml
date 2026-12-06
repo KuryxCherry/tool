@@ -35,8 +35,87 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
+      - name: Configure permanent self-signed keystore
+        id: signing
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          REPO_KS="app/signing/pulse-selfsign.jks"
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$RELEASE_STORE_PASSWORD" ] && [ -n "$RELEASE_KEY_ALIAS" ] && [ -n "$RELEASE_KEY_PASSWORD" ]; then
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$RUNNER_TEMP/pulse-release.jks"
+            keytool -list -keystore "$RUNNER_TEMP/pulse-release.jks" -storepass "$RELEASE_STORE_PASSWORD" -alias "$RELEASE_KEY_ALIAS" >/dev/null
+            echo "SIGNING_KEYSTORE_PATH=$RUNNER_TEMP/pulse-release.jks" >> "$GITHUB_ENV"
+            echo "SIGNING_STORE_PASSWORD=$RELEASE_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "SIGNING_KEY_ALIAS=$RELEASE_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "SIGNING_KEY_PASSWORD=$RELEASE_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "mode=secrets" >> "$GITHUB_OUTPUT"
+            echo "Using repository signing secrets (alias: $RELEASE_KEY_ALIAS)."
+          elif [ -f "$REPO_KS" ]; then
+            keytool -list -keystore "$REPO_KS" -storepass "pulse-selfsign" -alias "pulse-selfsign" >/dev/null
+            echo "mode=repo-selfsign" >> "$GITHUB_OUTPUT"
+            echo "Using built-in self-signed keystore: $REPO_KS"
+          else
+            mkdir -p app/signing
+            keytool -genkeypair \
+              -keystore "$REPO_KS" \
+              -storetype PKCS12 \
+              -alias pulse-selfsign \
+              -keyalg RSA \
+              -keysize 4096 \
+              -sigalg SHA256withRSA \
+              -validity 10000 \
+              -storepass pulse-selfsign \
+              -keypass pulse-selfsign \
+              -dname "CN=Pulse, OU=Kuryx, O=KuryxCherry, L=Unknown, ST=Unknown, C=CN" >/dev/null 2>&1
+            if [ "${{ github.event_name }}" != "pull_request" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add -f "$REPO_KS"
+              if ! git diff --cached --quiet; then
+                git commit -m "chore(signing): bootstrap permanent self-signed keystore [skip ci]"
+                if ! git push origin HEAD:main; then
+                  echo "::warning::Failed to push bootstrapped keystore back to main; future runs without this file may regenerate a new key."
+                fi
+              fi
+            fi
+            echo "mode=repo-selfsign-bootstrapped" >> "$GITHUB_OUTPUT"
+            echo "Bootstrapped permanent self-signed keystore at $REPO_KS"
+          fi
+
       - name: Build Debug & Release APKs
         run: gradle assembleDebug assembleRelease --stacktrace
+
+      - name: Verify APK signatures
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          APKSIGNER="$SDK_ROOT/build-tools/37.0.0/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          fi
+          RELEASE_APK="$(find app/build/outputs/apk/release -name '*.apk' -print -quit)"
+          DEBUG_APK="$(find app/build/outputs/apk/debug -name '*.apk' -print -quit)"
+          if [ -z "$RELEASE_APK" ] || [ -z "$DEBUG_APK" ]; then
+            echo "Expected release and debug APKs were not generated." >&2
+            exit 1
+          fi
+          REL_VERIFY="$("$APKSIGNER" verify --verbose --print-certs "$RELEASE_APK")"
+          DBG_VERIFY="$("$APKSIGNER" verify --verbose --print-certs "$DEBUG_APK")"
+          printf '=== Release APK ===\n%s\n' "$REL_VERIFY"
+          printf '=== Debug APK ===\n%s\n' "$DBG_VERIFY"
+          REL_SHA256="$(awk '/certificate SHA-256 digest:/ { sub(/.*digest:[[:space:]]*/, ""); print; exit }' <<< "$REL_VERIFY")"
+          DBG_SHA256="$(awk '/certificate SHA-256 digest:/ { sub(/.*digest:[[:space:]]*/, ""); print; exit }' <<< "$DBG_VERIFY")"
+          {
+            echo "## Pulse APK Signing Summary"
+            echo ""
+            echo "- Signing mode: ${{ steps.signing.outputs.mode }}"
+            echo "- Release cert SHA-256: $REL_SHA256"
+            echo "- Debug cert SHA-256: $DBG_SHA256"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4

@@ -4,6 +4,7 @@ build/
 local.properties
 *.keystore
 *.jks
+!app/signing/pulse-selfsign.jks
 .idea/
 *.iml
 .DS_Store

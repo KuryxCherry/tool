@@ -42,12 +42,24 @@ object MonitorIpc {
             putBoolean("smp_chg", s.sample.isCharging)
             putDouble("smp_bt", s.sample.batteryTempC)
             putDouble("smp_st", s.sample.socTempC)
+            putDouble("smp_gt", s.sample.gpuTempC)
+            putDouble("smp_skt", s.sample.skinTempC)
             putDouble("smp_fps", s.sample.fps)
             putInt("smp_jank", s.sample.jankFrames)
             putString("smp_pkg", s.sample.foregroundPkg)
             putString("smp_lbl", s.sample.foregroundLabel)
             putLong("smp_rc", s.sample.rawCurrent)
             putLong("smp_rv", s.sample.rawVoltage)
+            putDouble("smp_cl", s.sample.cpuLoadPct)
+            putIntArray("smp_cf", s.sample.cpuFreqMhz.toIntArray())
+            putIntArray("smp_cc", s.sample.cpuCapMhz.toIntArray())
+            putDoubleArray("smp_ccl", s.sample.cpuClusterLoadPct.toDoubleArray())
+            putInt("smp_gf", s.sample.gpuFreqMhz)
+            putDouble("smp_gl", s.sample.gpuLoadPct)
+            putBoolean("smp_sa", s.sample.schedActive)
+            putString("smp_sm", s.sample.schedMode)
+            putInt("smp_sp", s.sample.schedPerf)
+            putString("smp_sbn", s.sample.schedBottleneck)
 
             putBoolean("rec_active", s.recordingState.isRecording)
             putString("rec_pkg", s.recordingState.targetPkg)
@@ -61,6 +73,10 @@ object MonitorIpc {
             putLong("sum_since", s.dailySummary.trackingSinceMs)
             putLong("sum_unplug_ms", s.dailySummary.lastUnplugMs)
             putInt("sum_unplug_pct", s.dailySummary.lastUnplugPercent)
+            putInt("sum_start_pct", s.dailySummary.startBatteryPercent)
+            putInt("sum_end_pct", s.dailySummary.endBatteryPercent)
+            putLong("sum_chg_at", s.dailySummary.chargingDetectedAtMs)
+            putInt("sum_chg_pct", s.dailySummary.chargingStartPercent)
             putDouble("sum_on_s", s.dailySummary.screenOnSeconds)
             putDouble("sum_on_mwh", s.dailySummary.screenOnEnergyMwh)
             putInt("sum_on_cnt", s.dailySummary.screenOnSampleCount)
@@ -89,12 +105,24 @@ object MonitorIpc {
                 isCharging = b.getBoolean("smp_chg", false),
                 batteryTempC = b.getDouble("smp_bt", 0.0),
                 socTempC = b.getDouble("smp_st", 0.0),
+                gpuTempC = b.getDouble("smp_gt", 0.0),
+                skinTempC = b.getDouble("smp_skt", 0.0),
                 fps = b.getDouble("smp_fps", 0.0),
                 jankFrames = b.getInt("smp_jank", 0),
                 foregroundPkg = b.getString("smp_pkg", ""),
                 foregroundLabel = b.getString("smp_lbl", ""),
                 rawCurrent = b.getLong("smp_rc", 0L),
-                rawVoltage = b.getLong("smp_rv", 0L)
+                rawVoltage = b.getLong("smp_rv", 0L),
+                cpuLoadPct = b.getDouble("smp_cl", 0.0),
+                cpuFreqMhz = b.getIntArray("smp_cf")?.toList() ?: emptyList(),
+                cpuCapMhz = b.getIntArray("smp_cc")?.toList() ?: emptyList(),
+                cpuClusterLoadPct = b.getDoubleArray("smp_ccl")?.toList() ?: emptyList(),
+                gpuFreqMhz = b.getInt("smp_gf", 0),
+                gpuLoadPct = b.getDouble("smp_gl", 0.0),
+                schedActive = b.getBoolean("smp_sa", false),
+                schedMode = b.getString("smp_sm", ""),
+                schedPerf = b.getInt("smp_sp", 0),
+                schedBottleneck = b.getString("smp_sbn", "")
             ),
             recordingState = ActiveRecordingState(
                 isRecording = b.getBoolean("rec_active", false),
@@ -110,6 +138,10 @@ object MonitorIpc {
                 trackingSinceMs = b.getLong("sum_since", 0L),
                 lastUnplugMs = b.getLong("sum_unplug_ms", 0L),
                 lastUnplugPercent = b.getInt("sum_unplug_pct", 0),
+                startBatteryPercent = b.getInt("sum_start_pct", 0),
+                endBatteryPercent = b.getInt("sum_end_pct", 0),
+                chargingDetectedAtMs = b.getLong("sum_chg_at", 0L),
+                chargingStartPercent = b.getInt("sum_chg_pct", 0),
                 screenOnSeconds = b.getDouble("sum_on_s", 0.0),
                 screenOnEnergyMwh = b.getDouble("sum_on_mwh", 0.0),
                 screenOnSampleCount = b.getInt("sum_on_cnt", 0),

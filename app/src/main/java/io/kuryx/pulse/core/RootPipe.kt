@@ -132,30 +132,70 @@ object RootPipe {
             val marker = "__END_${System.nanoTime()}__"
             val sb = StringBuilder()
 
-            // Pure mksh built-in `read` produces zero child process forks for sysfs nodes.
-            sb.append("CUR=''; VOL=''; ST=''; CAP=''; TMP=''; SOC=''; DRM='';\n")
+            // Pure mksh built-in `read` produces zero child process forks for sysfs/proc nodes.
+            sb.append("CUR=''; VOL=''; ST=''; CAP=''; TMP=''; SOC=''; GPUT=''; SKINT=''; DRM=''; GFREQ=''; GBUSY='';\n")
             if (caps.currentPath.isNotEmpty()) {
-                sb.append("read CUR < ").append(shellQuote(caps.currentPath)).append(" 2>/dev/null || true\n")
+                sb.append("read -r CUR < ").append(shellQuote(caps.currentPath)).append(" 2>/dev/null || true\n")
             }
             if (caps.voltagePath.isNotEmpty()) {
-                sb.append("read VOL < ").append(shellQuote(caps.voltagePath)).append(" 2>/dev/null || true\n")
+                sb.append("read -r VOL < ").append(shellQuote(caps.voltagePath)).append(" 2>/dev/null || true\n")
             }
             if (caps.statusPath.isNotEmpty()) {
-                sb.append("read ST < ").append(shellQuote(caps.statusPath)).append(" 2>/dev/null || true\n")
+                sb.append("read -r ST < ").append(shellQuote(caps.statusPath)).append(" 2>/dev/null || true\n")
             }
             if (caps.capacityPath.isNotEmpty()) {
-                sb.append("read CAP < ").append(shellQuote(caps.capacityPath)).append(" 2>/dev/null || true\n")
+                sb.append("read -r CAP < ").append(shellQuote(caps.capacityPath)).append(" 2>/dev/null || true\n")
             }
             if (caps.tempPath.isNotEmpty()) {
-                sb.append("read TMP < ").append(shellQuote(caps.tempPath)).append(" 2>/dev/null || true\n")
+                sb.append("read -r TMP < ").append(shellQuote(caps.tempPath)).append(" 2>/dev/null || true\n")
             }
             if (caps.thermalPath.isNotEmpty()) {
-                sb.append("read SOC < ").append(shellQuote(caps.thermalPath)).append(" 2>/dev/null || true\n")
+                sb.append("read -r SOC < ").append(shellQuote(caps.thermalPath)).append(" 2>/dev/null || true\n")
+            }
+            if (caps.gpuThermalPath.isNotEmpty()) {
+                sb.append("read -r GPUT < ").append(shellQuote(caps.gpuThermalPath)).append(" 2>/dev/null || true\n")
+            }
+            if (caps.skinThermalPath.isNotEmpty()) {
+                sb.append("read -r SKINT < ").append(shellQuote(caps.skinThermalPath)).append(" 2>/dev/null || true\n")
             }
             if (caps.drmFpsPath.isNotEmpty()) {
-                sb.append("read DRM < ").append(shellQuote(caps.drmFpsPath)).append(" 2>/dev/null || true\n")
+                sb.append("read -r DRM < ").append(shellQuote(caps.drmFpsPath)).append(" 2>/dev/null || true\n")
             }
-            sb.append("echo \"SYSFS|\$CUR|\$VOL|\$ST|\$CAP|\$TMP|\$SOC|\$DRM\"\n")
+            if (caps.gpuFreqPath.isNotEmpty()) {
+                sb.append("read -r GFREQ < ").append(shellQuote(caps.gpuFreqPath)).append(" 2>/dev/null || true\n")
+            }
+            if (caps.gpuBusyPath.isNotEmpty()) {
+                sb.append("read -r GBUSY < ").append(shellQuote(caps.gpuBusyPath)).append(" 2>/dev/null || true\n")
+            }
+            sb.append("echo \"SYSFS|\$CUR|\$VOL|\$ST|\$CAP|\$TMP|\$SOC|\$GPUT|\$SKINT|\$DRM|\$GFREQ|\$GBUSY\"\n")
+
+            if (caps.cpuClusters.isNotEmpty()) {
+                val initVars = StringBuilder()
+                val outPairs = ArrayList<String>(caps.cpuClusters.size)
+                caps.cpuClusters.forEachIndexed { idx, _ ->
+                    initVars.append("CF").append(idx).append("=''; CM").append(idx).append("=''; ")
+                    outPairs.add("\$CF$idx:\$CM$idx")
+                }
+                sb.append(initVars).append('\n')
+                caps.cpuClusters.forEachIndexed { idx, cluster ->
+                    if (cluster.curFreqPath.isNotEmpty()) {
+                        sb.append("read -r CF").append(idx).append(" < ").append(shellQuote(cluster.curFreqPath)).append(" 2>/dev/null || true\n")
+                    }
+                    if (cluster.maxFreqPath.isNotEmpty()) {
+                        sb.append("read -r CM").append(idx).append(" < ").append(shellQuote(cluster.maxFreqPath)).append(" 2>/dev/null || true\n")
+                    }
+                }
+                sb.append("echo \"CPUF|").append(outPairs.joinToString(";")).append("\"\n")
+            }
+
+            sb.append("while read -r SLINE; do case \"\$SLINE\" in cpu*) echo \"STAT|\$SLINE\" ;; *) break ;; esac; done < /proc/stat 2>/dev/null || true\n")
+
+            if (caps.kfasDir.isNotEmpty()) {
+                val statusPath = "${caps.kfasDir}/status"
+                sb.append("while IFS= read -r KLINE; do echo \"KFAS|\$KLINE\"; done < ")
+                    .append(shellQuote(statusPath))
+                    .append(" 2>/dev/null || true\n")
+            }
 
             if (useTimestats) {
                 sb.append("dumpsys SurfaceFlinger --timestats -dump -clear 2>/dev/null | grep -E '^(totalFrames|jankyFrames|statsStart|statsEnd|displayRefreshRate|renderRate) =' || true\n")
@@ -168,7 +208,7 @@ object RootPipe {
             synchronized(this) {
                 if (closed) return emptyList()
                 sendRaw(sb.toString())
-                val lines = ArrayList<String>(12)
+                val lines = ArrayList<String>(24)
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (line == marker) break

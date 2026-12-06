@@ -21,6 +21,9 @@ object TelemetryHub {
     private val _dailySummary = MutableStateFlow(DailyPowerSummary())
     val dailySummary: StateFlow<DailyPowerSummary> = _dailySummary.asStateFlow()
 
+    private val _dailyHistory = MutableStateFlow<List<DailyHistoryRecord>>(emptyList())
+    val dailyHistory: StateFlow<List<DailyHistoryRecord>> = _dailyHistory.asStateFlow()
+
     private val _capabilities = MutableStateFlow(HardwareCapabilities())
     val capabilities: StateFlow<HardwareCapabilities> = _capabilities.asStateFlow()
 
@@ -70,6 +73,10 @@ object TelemetryHub {
 
     fun updateDailySummary(summary: DailyPowerSummary) {
         _dailySummary.value = summary
+    }
+
+    fun updateDailyHistory(list: List<DailyHistoryRecord>) {
+        _dailyHistory.value = list
     }
 
     fun updateCapabilities(caps: HardwareCapabilities) {

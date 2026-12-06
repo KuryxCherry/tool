@@ -37,13 +37,32 @@ data class OverlayConfig(
 
 data class MonitorConfig(
     val dailyEnabled: Boolean = false,
-    val dailyIntervalMs: Long = 3000L,
+    val dailyIntervalMs: Long = 5000L,
     val startDailyOnBoot: Boolean = false,
-    val showPowerInNotification: Boolean = false,
+    val showPowerInNotification: Boolean = true,
+    val notifIntervalMs: Long = 10000L,
+    val autoResetAfterCharge: Boolean = true,
     val gameIntervalMs: Long = 1000L,
     val calibration: CalibrationConfig = CalibrationConfig(),
     val overlayConfig: OverlayConfig = OverlayConfig()
 )
+
+data class CpuClusterInfo(
+    val policyName: String,
+    val relatedCpus: List<Int>,
+    val cpuinfoMaxMhz: Int,
+    val curFreqPath: String,
+    val maxFreqPath: String
+) {
+    val shortLabel: String
+        get() = when {
+            relatedCpus.isEmpty() -> policyName
+            relatedCpus.size == 1 -> "C${relatedCpus.first()}"
+            relatedCpus.last() - relatedCpus.first() + 1 == relatedCpus.size ->
+                "C${relatedCpus.first()}-${relatedCpus.last()}"
+            else -> "C${relatedCpus.joinToString(",")}"
+        }
+}
 
 data class HardwareCapabilities(
     val hasRoot: Boolean = false,
@@ -51,11 +70,19 @@ data class HardwareCapabilities(
     val drmFpsPath: String = "",
     val thermalPath: String = "",
     val thermalLabel: String = "",
+    val gpuThermalPath: String = "",
+    val gpuThermalLabel: String = "",
+    val skinThermalPath: String = "",
+    val skinThermalLabel: String = "",
     val currentPath: String = "/sys/class/power_supply/battery/current_now",
     val voltagePath: String = "/sys/class/power_supply/battery/voltage_now",
     val statusPath: String = "/sys/class/power_supply/battery/status",
     val capacityPath: String = "/sys/class/power_supply/battery/capacity",
-    val tempPath: String = "/sys/class/power_supply/battery/temp"
+    val tempPath: String = "/sys/class/power_supply/battery/temp",
+    val cpuClusters: List<CpuClusterInfo> = emptyList(),
+    val gpuFreqPath: String = "",
+    val gpuBusyPath: String = "",
+    val kfasDir: String = ""
 )
 
 data class TelemetrySample(
@@ -67,12 +94,33 @@ data class TelemetrySample(
     val isCharging: Boolean = false,
     val batteryTempC: Double = 0.0,
     val socTempC: Double = 0.0,
+    val gpuTempC: Double = 0.0,
+    val skinTempC: Double = 0.0,
     val fps: Double = 0.0,
     val jankFrames: Int = 0,
     val foregroundPkg: String = "",
     val foregroundLabel: String = "",
     val rawCurrent: Long = 0L,
-    val rawVoltage: Long = 0L
+    val rawVoltage: Long = 0L,
+    val cpuLoadPct: Double = 0.0,
+    val cpuFreqMhz: List<Int> = emptyList(),
+    val cpuCapMhz: List<Int> = emptyList(),
+    val cpuClusterLoadPct: List<Double> = emptyList(),
+    val gpuFreqMhz: Int = 0,
+    val gpuLoadPct: Double = 0.0,
+    val schedActive: Boolean = false,
+    val schedMode: String = "",
+    val schedTargetFps: Int = 0,
+    val schedPerf: Int = 0,
+    val schedBottleneck: String = "",
+    val schedCritBusyPct: Int = 0,
+    val schedFrameUs: Int = 0,
+    val schedExecUs: Int = 0,
+    val schedDelayUs: Int = 0,
+    val schedDqWaitUs: Int = 0,
+    val schedDroppedTotal: Int = 0,
+    val schedRescuesTotal: Int = 0,
+    val schedPreRescuesTotal: Int = 0
 )
 
 data class AppPowerStat(
@@ -91,6 +139,10 @@ data class DailyPowerSummary(
     val trackingSinceMs: Long = 0L,
     val lastUnplugMs: Long = 0L,
     val lastUnplugPercent: Int = 0,
+    val startBatteryPercent: Int = 0,
+    val endBatteryPercent: Int = 0,
+    val chargingDetectedAtMs: Long = 0L,
+    val chargingStartPercent: Int = 0,
     val screenOnSeconds: Double = 0.0,
     val screenOnEnergyMwh: Double = 0.0,
     val screenOnSampleCount: Int = 0,
@@ -114,6 +166,29 @@ data class DailyPowerSummary(
         get() = screenOnEnergyMwh + screenOffEnergyMwh
 }
 
+data class DailyHistoryRecord(
+    val id: String,
+    val startedAtMs: Long,
+    val endedAtMs: Long,
+    val startBatteryPercent: Int,
+    val endBatteryPercent: Int,
+    val triggerReason: String = "充电自动归档",
+    val summary: DailyPowerSummary,
+    val appStats: List<AppPowerStat>
+)
+
+data class ClusterBenchmarkSummary(
+    val policyName: String,
+    val label: String,
+    val hardwareMaxMhz: Int,
+    val avgFreqMhz: Double,
+    val maxFreqMhz: Int,
+    val minFreqMhz: Int,
+    val avgCapMhz: Double,
+    val throttleRatioPct: Double,
+    val avgLoadPct: Double
+)
+
 data class BenchmarkSample(
     val elapsedSec: Float,
     val powerW: Double,
@@ -122,7 +197,26 @@ data class BenchmarkSample(
     val voltageV: Double,
     val batteryTempC: Double,
     val socTempC: Double,
-    val foregroundPkg: String
+    val foregroundPkg: String,
+    val jankFrames: Int = 0,
+    val gpuTempC: Double = 0.0,
+    val skinTempC: Double = 0.0,
+    val cpuLoadPct: Double = 0.0,
+    val cpuFreqMhz: List<Int> = emptyList(),
+    val cpuCapMhz: List<Int> = emptyList(),
+    val cpuClusterLoadPct: List<Double> = emptyList(),
+    val gpuFreqMhz: Int = 0,
+    val gpuLoadPct: Double = 0.0,
+    val schedPerf: Int = 0,
+    val schedBottleneck: String = "",
+    val schedCritBusyPct: Int = 0,
+    val schedFrameUs: Int = 0,
+    val schedExecUs: Int = 0,
+    val schedDelayUs: Int = 0,
+    val schedDqWaitUs: Int = 0,
+    val schedDroppedDelta: Int = 0,
+    val schedRescuesDelta: Int = 0,
+    val schedPreRescuesDelta: Int = 0
 )
 
 data class BenchmarkSession(
@@ -141,7 +235,37 @@ data class BenchmarkSession(
     val fpsPerWatt: Double,
     val peakBatteryTempC: Double,
     val peakSocTempC: Double,
-    val samples: List<BenchmarkSample>
+    val samples: List<BenchmarkSample>,
+    val sampleIntervalMs: Long = 1000L,
+    val low5PctFps: Double = 0.0,
+    val fpsStdDev: Double = 0.0,
+    val severeDropRatioPct: Double = 0.0,
+    val totalJankFrames: Int = 0,
+    val powerStdDevW: Double = 0.0,
+    val totalEnergyMwh: Double = 0.0,
+    val avgBatteryTempC: Double = 0.0,
+    val avgSocTempC: Double = 0.0,
+    val avgGpuTempC: Double = 0.0,
+    val peakGpuTempC: Double = 0.0,
+    val peakSkinTempC: Double = 0.0,
+    val avgCpuLoadPct: Double = 0.0,
+    val clusterSummaries: List<ClusterBenchmarkSummary> = emptyList(),
+    val avgGpuFreqMhz: Double = 0.0,
+    val peakGpuFreqMhz: Int = 0,
+    val avgGpuLoadPct: Double = 0.0,
+    val peakGpuLoadPct: Double = 0.0,
+    val hasSchedulerTelemetry: Boolean = false,
+    val schedulerMode: String = "",
+    val avgSchedPerf: Double = 0.0,
+    val avgSchedFrameUs: Double = 0.0,
+    val avgSchedExecUs: Double = 0.0,
+    val avgSchedDelayUs: Double = 0.0,
+    val avgSchedDqWaitUs: Double = 0.0,
+    val schedDroppedTotal: Int = 0,
+    val schedRescuesTotal: Int = 0,
+    val schedPreRescuesTotal: Int = 0,
+    val schedBottleneckDist: String = "",
+    val envSnapshot: String = ""
 )
 
 data class ActiveRecordingState(
