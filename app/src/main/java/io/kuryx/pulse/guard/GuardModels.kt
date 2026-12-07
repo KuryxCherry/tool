@@ -13,7 +13,8 @@ data class XposedBridgeStatus(
 data class GuardConfig(
     val autostartEnabled: Boolean = false,
     val autostartPackages: Set<String> = emptySet(),
-    val linkStartRestrictEnabled: Boolean = false,
+    val associatedStartEnabled: Boolean = false,
+    val associatedStartPackages: Set<String> = emptySet(),
     val taskCleanupEnabled: Boolean = false,
     val taskCleanupPackages: Set<String> = emptySet(),
     val autoRefreezeEnabled: Boolean = false,
@@ -34,6 +35,7 @@ data class ManagedAppInfo(
 
 enum class GuardSubTab(val label: String) {
     AUTOSTART("后台启动"),
+    ASSOCIATED_START("关联启动"),
     TASK_CLEANUP("任务清理"),
     FREEZE("应用冻结")
 }

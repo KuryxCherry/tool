@@ -759,8 +759,20 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         updateGuardConfig { it.copy(autostartEnabled = enabled) }
     }
 
-    fun setLinkStartRestrictEnabled(enabled: Boolean) {
-        updateGuardConfig { it.copy(linkStartRestrictEnabled = enabled) }
+    fun setAssociatedStartEnabled(enabled: Boolean) {
+        updateGuardConfig { it.copy(associatedStartEnabled = enabled) }
+    }
+
+    fun toggleAssociatedStartPackage(packageName: String, restrict: Boolean) {
+        if (restrict && GuardContract.isProtectedCorePackage(packageName)) return
+        updateGuardConfig { cfg ->
+            val updated = if (restrict) {
+                cfg.associatedStartPackages + packageName
+            } else {
+                cfg.associatedStartPackages - packageName
+            }
+            cfg.copy(associatedStartPackages = updated)
+        }
     }
 
     fun toggleAutostartPackage(packageName: String, restrict: Boolean) {
@@ -805,6 +817,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         updateGuardConfig { cfg ->
             cfg.copy(
                 autostartPackages = cfg.autostartPackages - toRemove,
+                associatedStartPackages = cfg.associatedStartPackages - toRemove,
                 taskCleanupPackages = cfg.taskCleanupPackages - toRemove
             )
         }

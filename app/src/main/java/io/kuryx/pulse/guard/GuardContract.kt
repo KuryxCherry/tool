@@ -10,7 +10,9 @@ object GuardContract {
 
     const val KEY_AUTOSTART_ENABLED = "autostart_enabled"
     const val KEY_AUTOSTART_PACKAGES = "autostart_packages"
-    const val KEY_LINK_START_RESTRICT_ENABLED = "link_start_restrict_enabled"
+    const val KEY_ASSOCIATED_START_ENABLED = "associated_start_enabled"
+    const val KEY_ASSOCIATED_START_PACKAGES = "associated_start_packages"
+    const val KEY_LEGACY_LINK_START_RESTRICT_ENABLED = "link_start_restrict_enabled"
 
     const val KEY_TASK_CLEANUP_ENABLED = "task_cleanup_enabled"
     const val KEY_TASK_CLEANUP_PACKAGES = "task_cleanup_packages"
@@ -37,13 +39,15 @@ object GuardContract {
         }
     )
 
-    val TRUSTED_LINK_CALLER_PACKAGES: Set<String> = Collections.unmodifiableSet(
+    val TRUSTED_ASSOCIATED_CALLER_PACKAGES: Set<String> = Collections.unmodifiableSet(
         HashSet<String>().apply {
             add("android")
             add("system")
             add(SELF_PACKAGE)
             add("com.android.systemui")
             add("com.android.settings")
+            add("com.android.nfc")
+            add("com.google.android.nfc")
             add("com.android.intentresolver")
             add("com.google.android.intentresolver")
             add("com.android.packageinstaller")
@@ -53,6 +57,25 @@ object GuardContract {
             add("com.android.documentsui")
             add("com.google.android.documentsui")
             add("com.android.shell")
+        }
+    )
+
+    val NFC_DISCOVERY_ACTIONS: Set<String> = Collections.unmodifiableSet(
+        HashSet<String>().apply {
+            add("android.nfc.action.NDEF_DISCOVERED")
+            add("android.nfc.action.TECH_DISCOVERED")
+            add("android.nfc.action.TAG_DISCOVERED")
+            add("android.nfc.action.TRANSACTION_DETECTED")
+        }
+    )
+
+    const val PERM_BIND_NFC_SERVICE = "android.permission.BIND_NFC_SERVICE"
+
+    val NFC_HCE_SERVICE_ACTIONS: Set<String> = Collections.unmodifiableSet(
+        HashSet<String>().apply {
+            add("android.nfc.cardemulation.action.HOST_APDU_SERVICE")
+            add("android.nfc.cardemulation.action.OFF_HOST_APDU_SERVICE")
+            add("android.nfc.cardemulation.action.HOST_NFCF_SERVICE")
         }
     )
 

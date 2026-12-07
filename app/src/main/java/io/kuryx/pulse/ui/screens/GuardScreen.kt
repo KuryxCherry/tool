@@ -170,7 +170,9 @@ fun GuardScreen(
             .filter { app ->
                 !GuardContract.isProtectedCorePackage(app.packageName) &&
                     (app.isXposedModule || GuardContract.isWarnInfrastructurePackage(app.packageName)) &&
-                    (app.packageName in guardConfig.autostartPackages || app.packageName in guardConfig.taskCleanupPackages)
+                    (app.packageName in guardConfig.autostartPackages ||
+                        app.packageName in guardConfig.associatedStartPackages ||
+                        app.packageName in guardConfig.taskCleanupPackages)
             }
             .map { it.packageName }
             .toList()
@@ -187,6 +189,7 @@ fun GuardScreen(
     ) {
         val activeSet = when (selectedSubTab) {
             GuardSubTab.AUTOSTART -> guardConfig.autostartPackages
+            GuardSubTab.ASSOCIATED_START -> guardConfig.associatedStartPackages
             GuardSubTab.TASK_CLEANUP -> guardConfig.taskCleanupPackages
             GuardSubTab.FREEZE -> selectedFreezePackages
         }
@@ -338,6 +341,7 @@ fun GuardScreen(
                     }
                     val count = when (tab) {
                         GuardSubTab.AUTOSTART -> guardConfig.autostartPackages.size
+                        GuardSubTab.ASSOCIATED_START -> guardConfig.associatedStartPackages.size
                         GuardSubTab.TASK_CLEANUP -> guardConfig.taskCleanupPackages.size
                         GuardSubTab.FREEZE -> frozenCount
                     }
@@ -346,14 +350,25 @@ fun GuardScreen(
                         onCheckedChange = { selectedSubTab = tab },
                         shapes = shapes,
                         colors = toggleColors,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text(
-                            text = if (count > 0) "${tab.label} ($count)" else tab.label,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = tab.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = count.toString(),
+                                style = MaterialTheme.typography.labelSmall.merge(
+                                    TextStyle(fontFeatureSettings = "tnum")
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }
@@ -362,32 +377,26 @@ fun GuardScreen(
 
             when (selectedSubTab) {
                 GuardSubTab.AUTOSTART -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        MasterTogglePillCard(
-                            title = "使用「后台启动限制」",
-                            checked = guardConfig.autostartEnabled,
-                            onInfoClick = {
-                                infoDialogContent = "后台启动限制" to
-                                    "开启后，仅对下方开启开关的应用生效。当被限制应用不在前台时，系统框架会拦截广播、服务、ContentProvider 与定时任务拉起其进程；你从桌面主动打开时正常放行。"
-                            },
-                            onCheckedChange = { viewModel.setAutostartEnabled(it) }
-                        )
-                        SubToggleOptionCard(
-                            title = "同时限制链接启动",
-                            subtitle = if (guardConfig.autostartEnabled) {
-                                "拦截三方应用通过 URL 链接或跨应用跳转拉起已限制应用"
-                            } else {
-                                "需先开启上方「后台启动限制」总开关后生效"
-                            },
-                            checked = guardConfig.linkStartRestrictEnabled,
-                            enabled = guardConfig.autostartEnabled,
-                            onInfoClick = {
-                                infoDialogContent = "同时限制链接启动" to
-                                    "开启后，对下方已启用「后台启动限制」的应用，同步拦截其他三方应用通过 URL Scheme、网页 Deep Link 或跨应用 Activity 跳转将其拉起。从桌面图标、通知栏、系统设置、系统选择器、文件或拍照选取以及应用自身打开均正常放行。若某个应用需要被其他软件跳转唤起（例如支付或登录授权），关闭该应用的后台启动限制即可。"
-                            },
-                            onCheckedChange = { viewModel.setLinkStartRestrictEnabled(it) }
-                        )
-                    }
+                    MasterTogglePillCard(
+                        title = "使用「后台启动限制」",
+                        checked = guardConfig.autostartEnabled,
+                        onInfoClick = {
+                            infoDialogContent = "后台启动限制" to
+                                "开启后，仅对下方开启开关的应用生效。当被限制应用不在前台时，系统框架会拦截广播、服务、ContentProvider 与定时任务拉起其进程；你从桌面主动打开或触发 NFC 卡片模拟时正常放行。"
+                        },
+                        onCheckedChange = { viewModel.setAutostartEnabled(it) }
+                    )
+                }
+                GuardSubTab.ASSOCIATED_START -> {
+                    MasterTogglePillCard(
+                        title = "使用「关联启动限制」",
+                        checked = guardConfig.associatedStartEnabled,
+                        onInfoClick = {
+                            infoDialogContent = "关联启动限制" to
+                                "开启后，仅对下方开启开关的应用生效，与后台启动限制名单相互独立。当其他三方应用通过显式跳转、隐式 Action、URL Scheme 或广告跳转拉起已勾选应用时，系统框架会同步拦截；从桌面图标、通知栏、NFC 碰一碰、系统选择器、文件或拍照选取以及应用自身跳转均正常放行。"
+                        },
+                        onCheckedChange = { viewModel.setAssociatedStartEnabled(it) }
+                    )
                 }
                 GuardSubTab.TASK_CLEANUP -> {
                     MasterTogglePillCard(
@@ -588,6 +597,21 @@ fun GuardScreen(
                                     }
                                 )
                             }
+                            GuardSubTab.ASSOCIATED_START -> {
+                                val checked = app.packageName in guardConfig.associatedStartPackages
+                                AppGuardSwitchRow(
+                                    app = app,
+                                    checked = checked,
+                                    isProtected = isProtected,
+                                    onToggle = { next ->
+                                        if (next && (GuardContract.isWarnInfrastructurePackage(app.packageName) || app.isXposedModule)) {
+                                            pendingCriticalToggle = Triple(GuardSubTab.ASSOCIATED_START, app.packageName, app.label)
+                                        } else {
+                                            viewModel.toggleAssociatedStartPackage(app.packageName, next)
+                                        }
+                                    }
+                                )
+                            }
                             GuardSubTab.TASK_CLEANUP -> {
                                 val checked = app.packageName in guardConfig.taskCleanupPackages
                                 AppGuardSwitchRow(
@@ -707,7 +731,7 @@ fun GuardScreen(
             title = { Text("系统组件或模块提醒") },
             text = {
                 Text(
-                    "「${critical.third}」(${critical.second}) 属于系统基础组件或 Xposed 模块，开启后台拦截或划卡强杀可能导致桌面、电话异常、模块失效或高频重试风暴。确认继续开启吗？",
+                    "「${critical.third}」(${critical.second}) 属于系统基础组件或 Xposed 模块，开启后台拦截、关联启动限制或划卡强杀可能导致桌面、电话异常、模块失效或高频重试风暴。确认继续开启吗？",
                     style = MaterialTheme.typography.bodySmall
                 )
             },
@@ -716,6 +740,7 @@ fun GuardScreen(
                     pendingCriticalToggle = null
                     when (critical.first) {
                         GuardSubTab.AUTOSTART -> viewModel.toggleAutostartPackage(critical.second, true)
+                        GuardSubTab.ASSOCIATED_START -> viewModel.toggleAssociatedStartPackage(critical.second, true)
                         GuardSubTab.TASK_CLEANUP -> viewModel.toggleTaskCleanupPackage(critical.second, true)
                         GuardSubTab.FREEZE -> Unit
                     }
@@ -888,70 +913,6 @@ private fun MasterTogglePillCard(
                 }
             }
             Switch(checked = checked, onCheckedChange = onCheckedChange)
-        }
-    }
-}
-
-@Composable
-private fun SubToggleOptionCard(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    enabled: Boolean,
-    onInfoClick: () -> Unit,
-    onCheckedChange: (Boolean) -> Unit
-) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 8.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = if (enabled) {
-                            MaterialTheme.colorScheme.onSurface
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    IconButton(onClick = onInfoClick, modifier = Modifier.size(28.dp)) {
-                        Icon(
-                            imageVector = Icons.Rounded.Info,
-                            contentDescription = "说明",
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            Switch(
-                checked = checked,
-                enabled = enabled,
-                onCheckedChange = onCheckedChange
-            )
         }
     }
 }

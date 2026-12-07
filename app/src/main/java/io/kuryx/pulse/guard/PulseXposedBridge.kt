@@ -77,14 +77,19 @@ object PulseXposedBridge {
 
     fun loadConfig(): GuardConfig {
         if (!::localPrefs.isInitialized) return GuardConfig()
+        val associatedEnabled = if (localPrefs.contains(GuardContract.KEY_ASSOCIATED_START_ENABLED)) {
+            localPrefs.getBoolean(GuardContract.KEY_ASSOCIATED_START_ENABLED, false)
+        } else {
+            localPrefs.getBoolean(GuardContract.KEY_LEGACY_LINK_START_RESTRICT_ENABLED, false)
+        }
         return GuardConfig(
             autostartEnabled = localPrefs.getBoolean(GuardContract.KEY_AUTOSTART_ENABLED, false),
             autostartPackages = GuardContract.decodePackages(
                 localPrefs.getString(GuardContract.KEY_AUTOSTART_PACKAGES, "")
             ),
-            linkStartRestrictEnabled = localPrefs.getBoolean(
-                GuardContract.KEY_LINK_START_RESTRICT_ENABLED,
-                false
+            associatedStartEnabled = associatedEnabled,
+            associatedStartPackages = GuardContract.decodePackages(
+                localPrefs.getString(GuardContract.KEY_ASSOCIATED_START_PACKAGES, "")
             ),
             taskCleanupEnabled = localPrefs.getBoolean(GuardContract.KEY_TASK_CLEANUP_ENABLED, false),
             taskCleanupPackages = GuardContract.decodePackages(
@@ -101,13 +106,15 @@ object PulseXposedBridge {
     fun saveConfig(config: GuardConfig) {
         if (!::localPrefs.isInitialized) return
         val autostartRaw = GuardContract.encodePackages(config.autostartPackages)
+        val associatedRaw = GuardContract.encodePackages(config.associatedStartPackages)
         val cleanupRaw = GuardContract.encodePackages(config.taskCleanupPackages)
         val refreezeRaw = GuardContract.encodePackages(config.autoRefreezePackages)
 
         localPrefs.edit()
             .putBoolean(GuardContract.KEY_AUTOSTART_ENABLED, config.autostartEnabled)
             .putString(GuardContract.KEY_AUTOSTART_PACKAGES, autostartRaw)
-            .putBoolean(GuardContract.KEY_LINK_START_RESTRICT_ENABLED, config.linkStartRestrictEnabled)
+            .putBoolean(GuardContract.KEY_ASSOCIATED_START_ENABLED, config.associatedStartEnabled)
+            .putString(GuardContract.KEY_ASSOCIATED_START_PACKAGES, associatedRaw)
             .putBoolean(GuardContract.KEY_TASK_CLEANUP_ENABLED, config.taskCleanupEnabled)
             .putString(GuardContract.KEY_TASK_CLEANUP_PACKAGES, cleanupRaw)
             .putBoolean(GuardContract.KEY_AUTO_REFREEZE_ENABLED, config.autoRefreezeEnabled)
@@ -269,7 +276,11 @@ object PulseXposedBridge {
                     GuardContract.KEY_AUTOSTART_PACKAGES,
                     GuardContract.encodePackages(config.autostartPackages)
                 )
-                .putBoolean(GuardContract.KEY_LINK_START_RESTRICT_ENABLED, config.linkStartRestrictEnabled)
+                .putBoolean(GuardContract.KEY_ASSOCIATED_START_ENABLED, config.associatedStartEnabled)
+                .putString(
+                    GuardContract.KEY_ASSOCIATED_START_PACKAGES,
+                    GuardContract.encodePackages(config.associatedStartPackages)
+                )
                 .putBoolean(GuardContract.KEY_TASK_CLEANUP_ENABLED, config.taskCleanupEnabled)
                 .putString(
                     GuardContract.KEY_TASK_CLEANUP_PACKAGES,
