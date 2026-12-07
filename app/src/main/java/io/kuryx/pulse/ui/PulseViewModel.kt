@@ -417,10 +417,11 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             viewModelScope.launch(Dispatchers.IO) {
                 val prevSummary = store.loadDailySummary()
-                val prevStats = store.loadAppStats().values.sortedByDescending { it.energyMwh }
+                val prevStats = store.loadAppStats().values.sortedByDescending { it.effectiveChargeMah }
                 val hasData = prevSummary.screenOnSeconds >= 5.0 ||
                     prevSummary.screenOffSeconds >= 10.0 ||
                     prevSummary.totalEnergyMwh >= 0.5 ||
+                    prevSummary.totalChargeMah >= 0.2 ||
                     prevStats.isNotEmpty()
                 if (hasData) {
                     val nowMs = System.currentTimeMillis()

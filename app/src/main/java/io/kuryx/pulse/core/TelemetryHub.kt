@@ -95,7 +95,7 @@ object TelemetryHub {
     }
 
     fun updateAppStats(list: List<AppPowerStat>) {
-        _appStats.value = list.sortedByDescending { it.energyMwh }
+        _appStats.value = list.sortedByDescending { it.effectiveChargeMah }
     }
 
     fun updateSessions(list: List<BenchmarkSession>) {

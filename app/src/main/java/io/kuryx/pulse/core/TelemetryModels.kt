@@ -190,8 +190,12 @@ data class AppPowerStat(
     val peakPowerW: Double,
     val energyMwh: Double,
     val avgFps: Double,
-    val lastSeenMs: Long
-)
+    val lastSeenMs: Long,
+    val chargeMah: Double = 0.0
+) {
+    val effectiveChargeMah: Double
+        get() = if (chargeMah > 0.0) chargeMah else if (energyMwh > 0.0) energyMwh / 3.85 else 0.0
+}
 
 data class DailyPowerSummary(
     val trackingSinceMs: Long = 0L,
@@ -209,7 +213,8 @@ data class DailyPowerSummary(
     val screenOffEnergyMwh: Double = 0.0,
     val screenOffMah: Double = 0.0,
     val maxBatteryTempC: Double = 0.0,
-    val recentPowerPoints: List<Double> = emptyList()
+    val recentPowerPoints: List<Double> = emptyList(),
+    val screenOnMah: Double = 0.0
 ) {
     val screenOnAvgPowerW: Double
         get() = if (screenOnSeconds > 0.1) (screenOnEnergyMwh * 3.6) / screenOnSeconds else 0.0
@@ -222,6 +227,15 @@ data class DailyPowerSummary(
 
     val totalEnergyMwh: Double
         get() = screenOnEnergyMwh + screenOffEnergyMwh
+
+    val effectiveScreenOnMah: Double
+        get() = if (screenOnMah > 0.0) screenOnMah else if (screenOnEnergyMwh > 0.0) screenOnEnergyMwh / 3.85 else 0.0
+
+    val effectiveScreenOffMah: Double
+        get() = if (screenOffMah > 0.0) screenOffMah else if (screenOffEnergyMwh > 0.0) screenOffEnergyMwh / 3.85 else 0.0
+
+    val totalChargeMah: Double
+        get() = effectiveScreenOnMah + effectiveScreenOffMah
 }
 
 data class DailyHistoryRecord(
@@ -317,6 +331,7 @@ data class BenchmarkSession(
     val hitchEvents: List<FrameHitchEvent> = emptyList(),
     val powerStdDevW: Double = 0.0,
     val totalEnergyMwh: Double = 0.0,
+    val totalChargeMah: Double = 0.0,
     val avgBatteryTempC: Double = 0.0,
     val avgSocTempC: Double = 0.0,
     val avgGpuTempC: Double = 0.0,
@@ -347,7 +362,19 @@ data class BenchmarkSession(
     val schedPreRescuesTotal: Int = 0,
     val schedBottleneckDist: String = "",
     val envSnapshot: String = ""
-)
+) {
+    val effectiveChargeMah: Double
+        get() = if (totalChargeMah > 0.0) totalChargeMah else if (totalEnergyMwh > 0.0) totalEnergyMwh / 3.85 else 0.0
+}
+
+fun formatMah(mah: Double): String {
+    val safe = if (mah.isFinite() && mah > 0.0) mah else 0.0
+    return if (safe >= 100.0) {
+        String.format(java.util.Locale.US, "%.0f mAh", safe)
+    } else {
+        String.format(java.util.Locale.US, "%.1f mAh", safe)
+    }
+}
 
 data class ActiveRecordingState(
     val isRecording: Boolean = false,

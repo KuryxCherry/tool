@@ -90,6 +90,7 @@ object MonitorIpc {
             putInt("sum_chg_pct", s.dailySummary.chargingStartPercent)
             putDouble("sum_on_s", s.dailySummary.screenOnSeconds)
             putDouble("sum_on_mwh", s.dailySummary.screenOnEnergyMwh)
+            putDouble("sum_on_mah", s.dailySummary.screenOnMah)
             putInt("sum_on_cnt", s.dailySummary.screenOnSampleCount)
             putDouble("sum_on_peak", s.dailySummary.screenOnPeakPowerW)
             putDouble("sum_off_s", s.dailySummary.screenOffSeconds)
@@ -179,6 +180,7 @@ object MonitorIpc {
                 chargingStartPercent = b.getInt("sum_chg_pct", 0),
                 screenOnSeconds = b.getDouble("sum_on_s", 0.0),
                 screenOnEnergyMwh = b.getDouble("sum_on_mwh", 0.0),
+                screenOnMah = b.getDouble("sum_on_mah", 0.0),
                 screenOnSampleCount = b.getInt("sum_on_cnt", 0),
                 screenOnPeakPowerW = b.getDouble("sum_on_peak", 0.0),
                 screenOffSeconds = b.getDouble("sum_off_s", 0.0),

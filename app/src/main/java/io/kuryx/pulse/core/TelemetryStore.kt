@@ -244,7 +244,7 @@ class TelemetryStore(context: Context) {
                     endBatteryPercent = obj.optInt("endBatteryPercent", 0),
                     triggerReason = obj.optString("triggerReason", "充电自动归档"),
                     summary = parseSummaryJson(summaryObj),
-                    appStats = parseAppStatsJsonArray(appsArr).sortedByDescending { it.energyMwh }
+                    appStats = parseAppStatsJsonArray(appsArr).sortedByDescending { it.effectiveChargeMah }
                 )
             }.getOrNull()
         }.sortedByDescending { it.endedAtMs }
@@ -287,6 +287,7 @@ class TelemetryStore(context: Context) {
             put("chargingStartPercent", summary.chargingStartPercent)
             put("screenOnSeconds", safeDouble(summary.screenOnSeconds))
             put("screenOnEnergyMwh", safeDouble(summary.screenOnEnergyMwh))
+            put("screenOnMah", safeDouble(summary.screenOnMah))
             put("screenOnSampleCount", summary.screenOnSampleCount)
             put("screenOnPeakPowerW", safeDouble(summary.screenOnPeakPowerW))
             put("screenOffSeconds", safeDouble(summary.screenOffSeconds))
@@ -314,6 +315,7 @@ class TelemetryStore(context: Context) {
             chargingStartPercent = obj.optInt("chargingStartPercent", 0),
             screenOnSeconds = safeReadDouble(obj, "screenOnSeconds"),
             screenOnEnergyMwh = safeReadDouble(obj, "screenOnEnergyMwh"),
+            screenOnMah = safeReadDouble(obj, "screenOnMah"),
             screenOnSampleCount = obj.optInt("screenOnSampleCount", 0),
             screenOnPeakPowerW = safeReadDouble(obj, "screenOnPeakPowerW"),
             screenOffSeconds = safeReadDouble(obj, "screenOffSeconds"),
@@ -335,6 +337,7 @@ class TelemetryStore(context: Context) {
                 put("avgPowerW", safeDouble(s.avgPowerW))
                 put("peakPowerW", safeDouble(s.peakPowerW))
                 put("energyMwh", safeDouble(s.energyMwh))
+                put("chargeMah", safeDouble(s.chargeMah))
                 put("avgFps", safeDouble(s.avgFps))
                 put("lastSeenMs", s.lastSeenMs)
             })
@@ -356,6 +359,7 @@ class TelemetryStore(context: Context) {
                     avgPowerW = safeReadDouble(obj, "avgPowerW"),
                     peakPowerW = safeReadDouble(obj, "peakPowerW"),
                     energyMwh = safeReadDouble(obj, "energyMwh"),
+                    chargeMah = safeReadDouble(obj, "chargeMah"),
                     avgFps = safeReadDouble(obj, "avgFps"),
                     lastSeenMs = obj.optLong("lastSeenMs", 0L)
                 )
@@ -395,6 +399,7 @@ class TelemetryStore(context: Context) {
             put("peakPowerW", safeDouble(session.peakPowerW))
             put("powerStdDevW", safeDouble(session.powerStdDevW))
             put("totalEnergyMwh", safeDouble(session.totalEnergyMwh))
+            put("totalChargeMah", safeDouble(session.totalChargeMah))
             put("fpsPerWatt", safeDouble(session.fpsPerWatt))
             put("avgBatteryTempC", safeDouble(session.avgBatteryTempC))
             put("peakBatteryTempC", safeDouble(session.peakBatteryTempC))
@@ -694,6 +699,7 @@ class TelemetryStore(context: Context) {
                     hitchEvents = hitchEvents,
                     powerStdDevW = safeReadDouble(obj, "powerStdDevW"),
                     totalEnergyMwh = safeReadDouble(obj, "totalEnergyMwh"),
+                    totalChargeMah = safeReadDouble(obj, "totalChargeMah"),
                     avgBatteryTempC = safeReadDouble(obj, "avgBatteryTempC"),
                     avgSocTempC = safeReadDouble(obj, "avgSocTempC"),
                     avgGpuTempC = safeReadDouble(obj, "avgGpuTempC"),
@@ -799,6 +805,7 @@ class TelemetryStore(context: Context) {
         sb.append("# power_stats: avg_w=").append(fmt(session.avgPowerW, 3))
             .append(", peak_w=").append(fmt(session.peakPowerW, 3))
             .append(", std_dev_w=").append(fmt(session.powerStdDevW, 3))
+            .append(", total_mah=").append(fmt(session.effectiveChargeMah, 2))
             .append(", total_mwh=").append(fmt(session.totalEnergyMwh, 2))
             .append(", fps_per_watt=").append(fmt(session.fpsPerWatt, 2))
             .append('\n')
@@ -981,11 +988,11 @@ class TelemetryStore(context: Context) {
         sb.append(
             String.format(
                 Locale.US,
-                "功耗: 均 %.2f W · 峰 %.2f W · σ %.2f W · 耗电 %.1f mWh · 能效 %.1f FPS/W\n",
+                "功耗: 均 %.2f W · 峰 %.2f W · σ %.2f W · 耗电 %s · 能效 %.1f FPS/W\n",
                 session.avgPowerW,
                 session.peakPowerW,
                 session.powerStdDevW,
-                session.totalEnergyMwh,
+                formatMah(session.effectiveChargeMah),
                 session.fpsPerWatt
             )
         )
@@ -1136,12 +1143,15 @@ class TelemetryStore(context: Context) {
             .append('\n')
         sb.append("# battery=").append(record.startBatteryPercent).append("%->")
             .append(record.endBatteryPercent).append("%")
+            .append(", total_mah=").append(fmt(s.totalChargeMah, 2))
             .append(", total_mwh=").append(fmt(s.totalEnergyMwh, 2))
             .append(", screen_on_avg_w=").append(fmt(s.screenOnAvgPowerW, 3))
             .append(", screen_on_s=").append(fmt(s.screenOnSeconds, 1))
+            .append(", screen_on_mah=").append(fmt(s.effectiveScreenOnMah, 2))
             .append(", screen_on_mwh=").append(fmt(s.screenOnEnergyMwh, 2))
             .append(", screen_off_avg_ma=").append(fmt(s.screenOffAvgCurrentMa, 1))
             .append(", screen_off_s=").append(fmt(s.screenOffSeconds, 1))
+            .append(", screen_off_mah=").append(fmt(s.effectiveScreenOffMah, 2))
             .append(", screen_off_mwh=").append(fmt(s.screenOffEnergyMwh, 2))
             .append(", max_batt_temp_c=").append(fmt(s.maxBatteryTempC, 1))
             .append('\n')
@@ -1151,12 +1161,13 @@ class TelemetryStore(context: Context) {
 
     fun appStatsToCsv(stats: List<AppPowerStat>): String {
         val sb = StringBuilder()
-        sb.append("package,label,avg_power_w,peak_power_w,energy_mwh,active_sec,avg_fps\n")
+        sb.append("package,label,avg_power_w,peak_power_w,charge_mah,energy_mwh,active_sec,avg_fps\n")
         stats.forEach { s ->
             sb.append(s.packageName.replace(',', '_')).append(',')
                 .append(s.label.replace(',', ' ')).append(',')
                 .append(fmt(s.avgPowerW, 3)).append(',')
                 .append(fmt(s.peakPowerW, 3)).append(',')
+                .append(fmt(s.effectiveChargeMah, 2)).append(',')
                 .append(fmt(s.energyMwh, 2)).append(',')
                 .append(fmt(s.totalSeconds, 1)).append(',')
                 .append(fmt(s.avgFps, 1)).append('\n')

@@ -49,6 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.kuryx.pulse.core.HudViewMode
+import io.kuryx.pulse.core.formatMah
 import io.kuryx.pulse.ui.PulseViewModel
 import io.kuryx.pulse.ui.components.DualMetricSparkline
 import java.text.SimpleDateFormat
@@ -213,7 +214,7 @@ fun MonitorScreen(
                         )
                         DailyMetricCell(
                             title = "累计耗电",
-                            value = String.format(Locale.US, "%.1f mWh", dailySummary.totalEnergyMwh),
+                            value = formatMah(dailySummary.totalChargeMah),
                             subtitle = String.format(
                                 Locale.US,
                                 "峰值 %.1f°C",

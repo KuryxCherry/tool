@@ -71,6 +71,7 @@ import io.kuryx.pulse.core.AppPowerStat
 import io.kuryx.pulse.core.BenchmarkSession
 import io.kuryx.pulse.core.DailyHistoryRecord
 import io.kuryx.pulse.core.DailyPowerSummary
+import io.kuryx.pulse.core.formatMah
 import io.kuryx.pulse.ui.PulseViewModel
 import io.kuryx.pulse.ui.components.AppIconCache
 import io.kuryx.pulse.ui.components.ChartSeries
@@ -144,8 +145,9 @@ fun RecordsScreen(
         when (subTab) {
             0 -> {
                 val hasAnyDailyData = appStats.isNotEmpty() || dailySummary.totalEnergyMwh > 0.0 ||
+                    dailySummary.totalChargeMah > 0.0 ||
                     dailySummary.screenOnSeconds > 0.0 || dailySummary.screenOffSeconds > 0.0
-                val maxEnergy = appStats.maxOfOrNull { it.energyMwh }?.coerceAtLeast(1.0) ?: 1.0
+                val maxCharge = appStats.maxOfOrNull { it.effectiveChargeMah }?.coerceAtLeast(0.5) ?: 0.5
 
                 LazyColumn(
                     contentPadding = PaddingValues(top = 2.dp, bottom = 24.dp),
@@ -174,7 +176,7 @@ fun RecordsScreen(
                         }
                     } else {
                         items(appStats, key = { it.packageName }) { item ->
-                            AppPowerStatCard(item = item, maxEnergyMwh = maxEnergy)
+                            AppPowerStatCard(item = item, maxChargeMah = maxCharge)
                         }
                     }
                 }
@@ -300,7 +302,7 @@ private fun DailySummaryOverviewCard(
                     }
                 }
                 Text(
-                    text = String.format(Locale.US, "总耗电 %.1f mWh", summary.totalEnergyMwh),
+                    text = "总耗电 ${formatMah(summary.totalChargeMah)}",
                     style = MaterialTheme.typography.titleSmallEmphasized.merge(
                         TextStyle(fontFeatureSettings = "tnum")
                     ),
@@ -341,9 +343,9 @@ private fun DailySummaryOverviewCard(
             Text(
                 text = String.format(
                     Locale.US,
-                    "亮屏 %.1f mWh · 息屏 %.1f mWh · 最高 %.1f°C · 充电后自动归档",
-                    summary.screenOnEnergyMwh,
-                    summary.screenOffEnergyMwh,
+                    "亮屏 %s · 息屏 %s · 最高 %.1f°C · 充电后自动归档",
+                    formatMah(summary.effectiveScreenOnMah),
+                    formatMah(summary.effectiveScreenOffMah),
                     summary.maxBatteryTempC
                 ),
                 style = MaterialTheme.typography.labelSmall.merge(TextStyle(fontFeatureSettings = "tnum")),
@@ -463,7 +465,7 @@ private fun DailyHistoryCard(
                 )
                 SessionStatPill(
                     label = "总耗电",
-                    value = String.format(Locale.US, "%.1f mWh", summary.totalEnergyMwh),
+                    value = formatMah(summary.totalChargeMah),
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -486,7 +488,7 @@ private fun DailyHistoryCard(
                     }
 
                     if (record.appStats.isNotEmpty()) {
-                        val maxAppEnergy = record.appStats.maxOfOrNull { it.energyMwh }?.coerceAtLeast(1.0) ?: 1.0
+                        val maxAppCharge = record.appStats.maxOfOrNull { it.effectiveChargeMah }?.coerceAtLeast(0.5) ?: 0.5
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             record.appStats.take(10).forEach { app ->
                                 Surface(
@@ -513,9 +515,9 @@ private fun DailyHistoryCard(
                                                 Text(
                                                     text = String.format(
                                                         Locale.US,
-                                                        "峰值 %.2f W · 耗电 %.1f mWh · %s",
+                                                        "峰值 %.2f W · 耗电 %s · %s",
                                                         app.peakPowerW,
-                                                        app.energyMwh,
+                                                        formatMah(app.effectiveChargeMah),
                                                         formatRecordDuration(app.totalSeconds)
                                                     ),
                                                     style = MaterialTheme.typography.labelSmall.merge(
@@ -533,7 +535,7 @@ private fun DailyHistoryCard(
                                             )
                                         }
                                         LinearProgressIndicator(
-                                            progress = { (app.energyMwh / maxAppEnergy).toFloat().coerceIn(0.03f, 1f) },
+                                            progress = { (app.effectiveChargeMah / maxAppCharge).toFloat().coerceIn(0.03f, 1f) },
                                             modifier = Modifier.fillMaxWidth()
                                         )
                                     }
@@ -565,7 +567,7 @@ private fun DailyHistoryCard(
 }
 
 @Composable
-private fun AppPowerStatCard(item: AppPowerStat, maxEnergyMwh: Double) {
+private fun AppPowerStatCard(item: AppPowerStat, maxChargeMah: Double) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.extraLarge,
@@ -608,7 +610,7 @@ private fun AppPowerStatCard(item: AppPowerStat, maxEnergyMwh: Double) {
             }
 
             LinearProgressIndicator(
-                progress = { (item.energyMwh / maxEnergyMwh).toFloat().coerceIn(0.03f, 1f) },
+                progress = { (item.effectiveChargeMah / maxChargeMah).toFloat().coerceIn(0.03f, 1f) },
                 modifier = Modifier.fillMaxWidth()
             )
 
@@ -617,7 +619,7 @@ private fun AppPowerStatCard(item: AppPowerStat, maxEnergyMwh: Double) {
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = String.format(Locale.US, "峰值 %.2f W · 耗电 %.1f mWh", item.peakPowerW, item.energyMwh),
+                    text = String.format(Locale.US, "峰值 %.2f W · 耗电 %s", item.peakPowerW, formatMah(item.effectiveChargeMah)),
                     style = MaterialTheme.typography.labelMedium.merge(TextStyle(fontFeatureSettings = "tnum")),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -904,7 +906,7 @@ private fun BenchmarkSessionCard(
                                         )
                                         SessionStatPill(
                                             "总耗电",
-                                            String.format(Locale.US, "%.1f mWh", session.totalEnergyMwh),
+                                            formatMah(session.effectiveChargeMah),
                                             Modifier.weight(1f)
                                         )
                                         SessionStatPill(

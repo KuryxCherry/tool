@@ -44,6 +44,7 @@ import io.kuryx.pulse.core.RootPipe
 import io.kuryx.pulse.core.TelemetrySample
 import io.kuryx.pulse.core.TelemetryStore
 import io.kuryx.pulse.core.ThreadBenchmarkSummary
+import io.kuryx.pulse.core.formatMah
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -58,6 +59,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -212,9 +214,14 @@ class MonitorService : Service() {
     private var standbyAnchorChargeUah = -1L
     private var standbyAnchorVoltageMv = 3900
 
+    private var screenOnChargeAnchorUah = -1L
+    private var screenOnChargeAnchorElapsedMs = 0L
+    private val screenOnWindowAppWeights = LinkedHashMap<String, Double>()
+
     private val recordingLock = Any()
     private var recActive = false
     private var recStartMs = 0L
+    private var recStartChargeUah = -1L
     private var recPlannedSec = 0
     private var recIntervalMs = 1000L
     private var recTargetPkg = ""
@@ -229,10 +236,12 @@ class MonitorService : Service() {
                 Intent.ACTION_SCREEN_ON -> {
                     isScreenOn = true
                     settleStandbyAnchorIfActive()
+                    resetScreenOnChargeAnchor(seedFromCurrent = dailyEnabled && !isCharging)
                     reconcileLoops()
                 }
                 Intent.ACTION_SCREEN_OFF -> {
                     isScreenOn = false
+                    settleScreenOnChargeAnchor()
                     reconcileLoops()
                     if (dailyEnabled && !isCharging) {
                         startStandbyAnchorIfNeeded()
@@ -378,6 +387,7 @@ class MonitorService : Service() {
                     )
                     summaryDirty = true
                 }
+                resetScreenOnChargeAnchor(seedFromCurrent = isScreenOn && !isCharging)
                 reconcileLoops()
             }
             ACTION_REVIVE_DAILY -> {
@@ -402,9 +412,11 @@ class MonitorService : Service() {
                     )
                     summaryDirty = true
                 }
+                resetScreenOnChargeAnchor(seedFromCurrent = isScreenOn && !isCharging)
                 reconcileLoops()
             }
             ACTION_STOP_DAILY -> {
+                settleScreenOnChargeAnchor()
                 settleStandbyAnchorIfActive()
                 monitorConfig = store.loadMonitorConfig().copy(dailyEnabled = false)
                 dailyEnabled = false
@@ -481,6 +493,7 @@ class MonitorService : Service() {
         return summary.screenOnSeconds >= 5.0 ||
             summary.screenOffSeconds >= 10.0 ||
             summary.totalEnergyMwh >= 0.5 ||
+            summary.totalChargeMah >= 0.2 ||
             statsCount > 0
     }
 
@@ -511,6 +524,7 @@ class MonitorService : Service() {
         appStatsMap.clear()
         standbyAnchorElapsedMs = 0L
         standbyAnchorChargeUah = -1L
+        resetScreenOnChargeAnchor(seedFromCurrent = dailyEnabled && isScreenOn && !isCharging)
         val nowMs = System.currentTimeMillis()
         val curPct = batterySensor.currentBatteryPercent()
         dailySummary = DailyPowerSummary(
@@ -542,16 +556,18 @@ class MonitorService : Service() {
     }
 
     private fun archiveAndResetDailyCycle(triggerReason: String) {
+        settleScreenOnChargeAnchor()
         settleStandbyAnchorIfActive()
         val nowMs = System.currentTimeMillis()
         val curPct = batterySensor.currentBatteryPercent()
         val prevSummary = dailySummary
-        val prevStats = appStatsMap.values.sortedByDescending { it.energyMwh }
+        val prevStats = appStatsMap.values.sortedByDescending { it.effectiveChargeMah }
         val shouldArchive = hasArchivableDailyData(prevSummary, prevStats.size)
 
         appStatsMap.clear()
         standbyAnchorElapsedMs = 0L
         standbyAnchorChargeUah = -1L
+        resetScreenOnChargeAnchor(seedFromCurrent = dailyEnabled && isScreenOn && !isCharging)
         dailySummary = DailyPowerSummary(
             trackingSinceMs = if (dailyEnabled) nowMs else 0L,
             lastUnplugMs = if (dailyEnabled && !isCharging) nowMs else 0L,
@@ -609,6 +625,7 @@ class MonitorService : Service() {
 
     private fun handleChargingTransition(nowCharging: Boolean) {
         if (nowCharging) {
+            settleScreenOnChargeAnchor()
             settleStandbyAnchorIfActive()
             if (dailyEnabled && monitorConfig.autoResetAfterCharge && hasArchivableDailyData()) {
                 val nowMs = System.currentTimeMillis()
@@ -647,6 +664,8 @@ class MonitorService : Service() {
                 summaryDirty = true
                 if (!isScreenOn) {
                     startStandbyAnchorIfNeeded()
+                } else {
+                    resetScreenOnChargeAnchor(seedFromCurrent = true)
                 }
             }
         }
@@ -1119,6 +1138,58 @@ class MonitorService : Service() {
         )
     }
 
+    private fun resetScreenOnChargeAnchor(seedFromCurrent: Boolean) {
+        screenOnWindowAppWeights.clear()
+        if (seedFromCurrent && !isCharging) {
+            val uah = batterySensor.readChargeCounterUah()
+            if (uah > 0L) {
+                screenOnChargeAnchorUah = uah
+                screenOnChargeAnchorElapsedMs = SystemClock.elapsedRealtime()
+                return
+            }
+        }
+        screenOnChargeAnchorUah = -1L
+        screenOnChargeAnchorElapsedMs = 0L
+    }
+
+    private fun distributeHardwareMahToApps(deltaMah: Double) {
+        if (deltaMah <= 0.0 || screenOnWindowAppWeights.isEmpty()) {
+            screenOnWindowAppWeights.clear()
+            return
+        }
+        val totalW = screenOnWindowAppWeights.values.sum()
+        if (totalW > 0.0) {
+            for ((pkg, w) in screenOnWindowAppWeights) {
+                val stat = appStatsMap[pkg] ?: continue
+                val share = deltaMah * (w / totalW)
+                appStatsMap[pkg] = stat.copy(chargeMah = stat.chargeMah + share)
+                appStatsDirty = true
+            }
+        }
+        screenOnWindowAppWeights.clear()
+    }
+
+    private fun settleScreenOnChargeAnchor(currentUahOverride: Long = -1L) {
+        if (screenOnChargeAnchorUah <= 0L) {
+            screenOnWindowAppWeights.clear()
+            return
+        }
+        val curUah = if (currentUahOverride > 0L) currentUahOverride else batterySensor.readChargeCounterUah()
+        if (curUah > 0L && curUah < screenOnChargeAnchorUah) {
+            val dtAnchorSec = ((SystemClock.elapsedRealtime() - screenOnChargeAnchorElapsedMs) / 1000.0)
+                .coerceAtLeast(1.0)
+            val candMah = (screenOnChargeAnchorUah - curUah) / 1000.0
+            if (candMah <= dtAnchorSec * 5.0) {
+                dailySummary = dailySummary.copy(screenOnMah = dailySummary.screenOnMah + candMah)
+                summaryDirty = true
+                distributeHardwareMahToApps(candMah)
+            }
+        }
+        screenOnWindowAppWeights.clear()
+        screenOnChargeAnchorUah = -1L
+        screenOnChargeAnchorElapsedMs = 0L
+    }
+
     private fun accumulateDailyAndAppPower(
         sample: TelemetrySample,
         dtSec: Double,
@@ -1126,8 +1197,84 @@ class MonitorService : Service() {
     ) {
         if (sample.isCharging || sample.powerW <= 0.01 || dtSec <= 0.0 || dtSec > 30.0) return
         val deltaMwh = (sample.powerW * 1000.0) * (dtSec / 3600.0)
+        val polledDeltaMah = abs(sample.currentMa) * (dtSec / 3600.0)
+        val curUah = if (countScreenOn) batterySensor.readChargeCounterUah() else -1L
+        val useHwCoulomb = countScreenOn && curUah > 0L
+
+        val pkg = sample.foregroundPkg
+        if (pkg.isNotBlank()) {
+            val prev = appStatsMap[pkg]
+            val appDeltaMah = if (!useHwCoulomb) polledDeltaMah else 0.0
+            val next = if (prev == null) {
+                AppPowerStat(
+                    packageName = pkg,
+                    label = sample.foregroundLabel,
+                    totalSeconds = dtSec,
+                    sampleCount = 1,
+                    avgPowerW = sample.powerW,
+                    peakPowerW = sample.powerW,
+                    energyMwh = deltaMwh,
+                    avgFps = sample.fps,
+                    lastSeenMs = sample.timestampMs,
+                    chargeMah = appDeltaMah
+                )
+            } else {
+                val n = prev.sampleCount + 1
+                val newAvgW = ((prev.avgPowerW * prev.sampleCount) + sample.powerW) / n
+                val newAvgFps = if (sample.fps > 0.0) {
+                    ((prev.avgFps * prev.sampleCount) + sample.fps) / n
+                } else {
+                    prev.avgFps
+                }
+                prev.copy(
+                    label = sample.foregroundLabel,
+                    totalSeconds = prev.totalSeconds + dtSec,
+                    sampleCount = n,
+                    avgPowerW = newAvgW,
+                    peakPowerW = maxOf(prev.peakPowerW, sample.powerW),
+                    energyMwh = prev.energyMwh + deltaMwh,
+                    avgFps = newAvgFps,
+                    lastSeenMs = sample.timestampMs,
+                    chargeMah = prev.chargeMah + appDeltaMah
+                )
+            }
+            appStatsMap[pkg] = next
+            appStatsDirty = true
+        }
 
         if (countScreenOn) {
+            var deltaOnMah = 0.0
+            if (useHwCoulomb) {
+                if (pkg.isNotBlank()) {
+                    val weight = abs(sample.currentMa).coerceAtLeast(1.0) * dtSec
+                    screenOnWindowAppWeights[pkg] = (screenOnWindowAppWeights[pkg] ?: 0.0) + weight
+                }
+                if (screenOnChargeAnchorUah <= 0L) {
+                    screenOnChargeAnchorUah = curUah
+                    screenOnChargeAnchorElapsedMs = SystemClock.elapsedRealtime()
+                } else if (curUah < screenOnChargeAnchorUah) {
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    val dtAnchorSec = ((nowElapsed - screenOnChargeAnchorElapsedMs) / 1000.0).coerceAtLeast(1.0)
+                    val candMah = (screenOnChargeAnchorUah - curUah) / 1000.0
+                    if (candMah <= dtAnchorSec * 5.0) {
+                        deltaOnMah = candMah
+                        screenOnChargeAnchorUah = curUah
+                        screenOnChargeAnchorElapsedMs = nowElapsed
+                        distributeHardwareMahToApps(candMah)
+                    } else {
+                        screenOnChargeAnchorUah = curUah
+                        screenOnChargeAnchorElapsedMs = nowElapsed
+                        screenOnWindowAppWeights.clear()
+                    }
+                } else if (curUah > screenOnChargeAnchorUah + 50_000L) {
+                    screenOnChargeAnchorUah = curUah
+                    screenOnChargeAnchorElapsedMs = SystemClock.elapsedRealtime()
+                    screenOnWindowAppWeights.clear()
+                }
+            } else {
+                deltaOnMah = polledDeltaMah
+            }
+
             val baseSince = if (dailySummary.trackingSinceMs == 0L) sample.timestampMs else dailySummary.trackingSinceMs
             val startPct = if (dailySummary.startBatteryPercent == 0 && sample.batteryPercent > 0) {
                 sample.batteryPercent
@@ -1146,6 +1293,7 @@ class MonitorService : Service() {
                 endBatteryPercent = endPct,
                 screenOnSeconds = dailySummary.screenOnSeconds + dtSec,
                 screenOnEnergyMwh = dailySummary.screenOnEnergyMwh + deltaMwh,
+                screenOnMah = dailySummary.screenOnMah + deltaOnMah,
                 screenOnSampleCount = dailySummary.screenOnSampleCount + 1,
                 screenOnPeakPowerW = maxOf(dailySummary.screenOnPeakPowerW, sample.powerW),
                 maxBatteryTempC = maxOf(dailySummary.maxBatteryTempC, sample.batteryTempC),
@@ -1153,43 +1301,6 @@ class MonitorService : Service() {
             )
             summaryDirty = true
         }
-
-        val pkg = sample.foregroundPkg
-        if (pkg.isBlank()) return
-        val prev = appStatsMap[pkg]
-        val next = if (prev == null) {
-            AppPowerStat(
-                packageName = pkg,
-                label = sample.foregroundLabel,
-                totalSeconds = dtSec,
-                sampleCount = 1,
-                avgPowerW = sample.powerW,
-                peakPowerW = sample.powerW,
-                energyMwh = deltaMwh,
-                avgFps = sample.fps,
-                lastSeenMs = sample.timestampMs
-            )
-        } else {
-            val n = prev.sampleCount + 1
-            val newAvgW = ((prev.avgPowerW * prev.sampleCount) + sample.powerW) / n
-            val newAvgFps = if (sample.fps > 0.0) {
-                ((prev.avgFps * prev.sampleCount) + sample.fps) / n
-            } else {
-                prev.avgFps
-            }
-            prev.copy(
-                label = sample.foregroundLabel,
-                totalSeconds = prev.totalSeconds + dtSec,
-                sampleCount = n,
-                avgPowerW = newAvgW,
-                peakPowerW = maxOf(prev.peakPowerW, sample.powerW),
-                energyMwh = prev.energyMwh + deltaMwh,
-                avgFps = newAvgFps,
-                lastSeenMs = sample.timestampMs
-            )
-        }
-        appStatsMap[pkg] = next
-        appStatsDirty = true
     }
 
     private fun startStandbyAnchorIfNeeded() {
@@ -1256,6 +1367,7 @@ class MonitorService : Service() {
         val state = synchronized(recordingLock) {
             recActive = true
             recStartMs = System.currentTimeMillis()
+            recStartChargeUah = if (!isCharging) batterySensor.readChargeCounterUah() else -1L
             recPlannedSec = durationSec.coerceAtLeast(0)
             recIntervalMs = intervalMs
             recTargetPkg = pkg
@@ -1425,9 +1537,11 @@ class MonitorService : Service() {
             val envSnap = recEnvSnapshot
             val schedMode = recLastSchedMode
             val intervalMs = recIntervalMs
+            val startChargeUah = recStartChargeUah
             recSamples.clear()
             recEnvSnapshot = ""
             recLastSchedMode = ""
+            recStartChargeUah = -1L
             prevRecKfasDrop = -1
             prevRecKfasRescue = -1
             prevRecKfasPreRescue = -1
@@ -1463,14 +1577,39 @@ class MonitorService : Service() {
             val fpsPerWatt = if (avgPowerW > 0.05) avgFps / avgPowerW else 0.0
 
             var totalEnergyMwh = 0.0
+            var integratedMah = 0.0
             if (samplesCopy.size == 1) {
-                totalEnergyMwh = samplesCopy[0].powerW * 1000.0 * ((intervalMs / 1000.0) / 3600.0)
+                val singleHrs = (intervalMs / 1000.0) / 3600.0
+                totalEnergyMwh = samplesCopy[0].powerW * 1000.0 * singleHrs
+                integratedMah = abs(samplesCopy[0].currentMa) * singleHrs
             } else {
                 for (i in 1 until samplesCopy.size) {
                     val dt = (samplesCopy[i].elapsedSec - samplesCopy[i - 1].elapsedSec).toDouble().coerceIn(0.1, 10.0)
+                    val dtHrs = dt / 3600.0
                     val avgPairW = (samplesCopy[i].powerW + samplesCopy[i - 1].powerW) * 0.5
-                    totalEnergyMwh += avgPairW * 1000.0 * (dt / 3600.0)
+                    val avgPairMa = (abs(samplesCopy[i].currentMa) + abs(samplesCopy[i - 1].currentMa)) * 0.5
+                    totalEnergyMwh += avgPairW * 1000.0 * dtHrs
+                    integratedMah += avgPairMa * dtHrs
                 }
+            }
+            val endChargeUah = if (!isCharging) batterySensor.readChargeCounterUah() else -1L
+            val totalChargeMah = if (!isCharging &&
+                startChargeUah > 0L &&
+                endChargeUah > 0L &&
+                startChargeUah > endChargeUah &&
+                durationSec >= 10L
+            ) {
+                val candHwMah = (startChargeUah - endChargeUah) / 1000.0
+                if (candHwMah >= 2.0 &&
+                    candHwMah <= durationSec * 5.0 &&
+                    (integratedMah <= 5.0 || candHwMah in (integratedMah * 0.4)..(integratedMah * 2.5))
+                ) {
+                    candHwMah
+                } else {
+                    integratedMah
+                }
+            } else {
+                integratedMah
             }
 
             val batTemps = samplesCopy.map { it.batteryTempC }.filter { it > 0.0 }
@@ -1791,6 +1930,7 @@ class MonitorService : Service() {
                 hitchEvents = hitchEvents,
                 powerStdDevW = powerStdDevW,
                 totalEnergyMwh = totalEnergyMwh,
+                totalChargeMah = totalChargeMah,
                 avgBatteryTempC = avgBat,
                 avgSocTempC = avgSoc,
                 avgGpuTempC = avgGpuT,
@@ -2004,8 +2144,8 @@ class MonitorService : Service() {
                 val fgName = latestSample.foregroundLabel.ifBlank { "桌面 / 系统" }
                 body = String.format(
                     Locale.US,
-                    "耗电 %.1f mWh · %.1f°C · %s",
-                    dailySummary.totalEnergyMwh,
+                    "耗电 %s · %.1f°C · %s",
+                    formatMah(dailySummary.totalChargeMah),
                     latestSample.batteryTempC,
                     fgName
                 )
@@ -2049,6 +2189,7 @@ class MonitorService : Service() {
         isForegroundPromoted = false
         runCatching { unregisterReceiver(systemReceiver) }
         finalizeRecording()
+        settleScreenOnChargeAnchor()
         settleStandbyAnchorIfActive()
         dailyJob?.cancel()
         gameJob?.cancel()
